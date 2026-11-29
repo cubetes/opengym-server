@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 pub const LABEL: &str = "io.github.cubetes.opengym-server";
 pub const TRAY_LABEL: &str = "io.github.cubetes.opengym-server.tray";
-const TOOL_WAIT: Duration = Duration::from_secs(10);
+// Over 10 s: launchd holds a restart up to 10 s after the job last started, and `kickstart -k` waits for it.
+const TOOL_WAIT: Duration = Duration::from_secs(30);
 const START_WAIT: Duration = Duration::from_secs(15);
 const TEST_NOTE: &str = "Test mode (OPENGYM_SERVER_NO_AUTOSTART=1): no start entry was made.";
 
