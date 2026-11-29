@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openGym Server</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff; --fg: #1d1d1f; --muted: #5f5f66; --line: #d9d9de;
+    --ok: #1a7f37; --bad: #b42318; --ask: #8a5a00; --accent: #0a62c2; --on-accent: #ffffff;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #1b1b1d; --fg: #f2f2f4; --muted: #a8a8b0; --line: #38383c;
+      --ok: #5ccf7a; --bad: #ff7b72; --ask: #e8b54a; --accent: #5aa2ff; --on-accent: #0b1220;
+    }
+  }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 1rem/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 36rem; margin: 0 auto; padding: 2rem 1rem 3rem; }
+  h1 { font-size: 1.5rem; margin: 0; }
+  .muted { color: var(--muted); }
+  #flow { margin: .1rem 0 1.5rem; }
+  ol { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; gap: .75rem; padding: .75rem 0; border-top: 1px solid var(--line); }
+  li:last-child { border-bottom: 1px solid var(--line); }
+  .icon { flex: none; width: 1.5rem; text-align: center; font-weight: 700; }
+  .waiting .icon { color: var(--muted); }
+  .done .icon { color: var(--ok); }
+  .needs_user .icon { color: var(--ask); }
+  .failed .icon { color: var(--bad); }
+  .body { min-width: 0; overflow-wrap: anywhere; }
+  .title { font-weight: 600; }
+  .waiting .title { font-weight: 400; color: var(--muted); }
+  .line { font-size: .95rem; margin-top: .15rem; }
+  .failed .line { color: var(--bad); }
+  .spin { display: inline-block; width: .9rem; height: .9rem; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: turn 1s linear infinite; vertical-align: -.1rem; }
+  @keyframes turn { to { transform: rotate(360deg); } }
+  @media (prefers-reduced-motion: reduce) { .spin { animation: none; border-color: var(--accent); } }
+  button, .open { display: inline-block; margin-top: .5rem; padding: .5rem 1rem; border: 0; border-radius: .5rem; background: var(--accent); color: var(--on-accent); font: inherit; font-weight: 600; text-decoration: none; cursor: pointer; }
+  button:disabled { opacity: .6; cursor: default; }
+  button:focus-visible, .open:focus-visible { outline: 3px solid var(--fg); outline-offset: 2px; }
+  #end { margin-top: 1.5rem; }
+  .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+</style>
+</head>
+<body>
+<main>
+  <h1>openGym Server</h1>
+  <p id="flow" class="muted"></p>
+  <ol id="steps"></ol>
+  <p id="now" class="vh" aria-live="polite"></p>
+  <section id="end" hidden>
+    <p id="next"></p>
+    <a id="open" class="open" target="_blank" rel="noopener" hidden>Open openGym</a>
+  </section>
+  <p id="lost" class="muted" hidden>This page lost its connection to openGym Server. If you closed the window or the command, you can close this page.</p>
+</main>
+<script>
+  const $ = id => document.getElementById(id)
+  const ICON = { waiting: '○', done: '✓', needs_user: '✋', failed: '✕' }
+  const SAY = { waiting: 'Waiting', working: 'Working', done: 'Done', needs_user: 'Needs you', failed: 'Failed' }
+  let last = '', spoken = ''
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag)
+    if (cls) e.className = cls
+    if (text != null) e.textContent = text
+    return e
+  }
+
+  async function post(path, button) {
+    button.disabled = true
+    try { await fetch(path, { method: 'POST' }) } catch {}
+  }
+
+  function row(s) {
+    const kind = s.state.kind, d = s.state.data
+    const li = el('li', kind)
+    const icon = el('span', 'icon')
+    icon.setAttribute('aria-hidden', 'true')
+    if (kind === 'working') icon.append(el('span', 'spin')); else icon.textContent = ICON[kind]
+    const body = el('div', 'body')
+    const title = el('div', 'title')
+    title.append(el('span', 'vh', SAY[kind] + ': '), s.title)
+    body.append(title)
+    let line = null
+    if (kind === 'working') line = [d.secs + ' s', s.detail].filter(Boolean).join(' · ')
+    if (kind === 'done' && d) line = d
+    if (kind === 'needs_user') line = d.message
+    if (kind === 'failed') line = d
+    if (line) body.append(el('div', 'line' + (kind === 'working' || kind === 'done' ? ' muted' : ''), line))
+    if (kind === 'needs_user') {
+      const b = el('button', null, d.action)
+      b.onclick = () => post('/confirm', b)
+      body.append(b)
+    }
+    if (kind === 'failed') {
+      const b = el('button', null, 'Try again')
+      b.onclick = () => post('/retry', b)
+      body.append(b)
+    }
+    li.append(icon, body)
+    return li
+  }
+
+  function render(st) {
+    $('flow').textContent = st.flow
+    $('steps').replaceChildren(...st.steps.map(row))
+    const n = st.steps.length
+    const i = st.steps.findIndex(s => s.state.kind !== 'done')
+    const say = st.finished ? 'All steps done.' : i < 0 ? '' : `Step ${i + 1} of ${n}, ${st.steps[i].title}: ${SAY[st.steps[i].state.kind]}.`
+    if (say !== spoken) $('now').textContent = spoken = say
+    $('end').hidden = !st.finished
+    $('next').textContent = st.next || ''
+    $('open').hidden = !(st.finished && st.open)
+    if (st.open) $('open').href = st.open
+  }
+
+  async function tick() {
+    let text
+    try {
+      const r = await fetch('/state', { cache: 'no-store' })
+      if (!r.ok) throw new Error(r.status)
+      text = await r.text()
+      $('lost').hidden = true
+    } catch {
+      $('lost').hidden = false
+      return setTimeout(tick, 2000)
+    }
+    // Redraw only on a change, so a focused button stays focused.
+    if (text !== last) { last = text; render(JSON.parse(text)) }
+    if (!JSON.parse(text).finished) setTimeout(tick, 500)
+  }
+  tick()
+</script>
+</body>
+</html>

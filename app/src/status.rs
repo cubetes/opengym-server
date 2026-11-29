@@ -1,0 +1,260 @@
+// What `status`, the tray and scripts show: is it up, which version, last sync, last backup, updates.
+use crate::backup;
+use crate::paths::Paths;
+use crate::settings::{env_value, is_newer};
+use crate::steps::{FlowState, StepState};
+use serde::Serialize;
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Up,
+    Partial,
+    Down,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Status {
+    pub state: State,
+    pub version: String,
+    pub build: Option<String>,
+    /// Unix seconds.
+    pub last_sync: Option<u64>,
+    /// The newest backup's day, YYYY-MM-DD.
+    pub last_backup: Option<String>,
+    /// The phone address (an https ORIGIN).
+    pub phone: Option<String>,
+    /// openGym's newer version, when there is one.
+    pub update: Option<String>,
+    /// Where the last set-up / phone / upgrade flow stopped, when it did not finish.
+    pub flow_problem: Option<String>,
+}
+
+const UPSTREAM: &str = "https://raw.githubusercontent.com/DuarteSantos8/openGym/main/api/package.json";
+const DAY: u64 = 86_400;
+
+pub(crate) fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into()
+}
+
+/// For 127.0.0.1: a proxy from the environment must not stand between us and it.
+pub(crate) fn local_agent() -> ureq::Agent {
+    ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).proxy(None).build().into()
+}
+
+pub(crate) fn answers(a: &ureq::Agent, url: &str) -> bool {
+    a.get(url).call().is_ok_and(|r| r.status() == 200)
+}
+
+fn json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+pub fn read(p: &Paths) -> Status {
+    let env = fs::read_to_string(p.env_file()).ok();
+    let origin = env.as_deref().and_then(|e| env_value(e, "ORIGIN"));
+    let phone = origin.filter(|o| o.starts_with("https://"));
+    // No settings = never set up: nothing to ask (and the ports would only be guesses).
+    let state = env.as_deref().map_or(State::Down, |e| {
+        let local = local_agent();
+        let port = |k, d: u16| env_value(e, k).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let api = answers(&local, &format!("http://127.0.0.1:{}/api/health", port("PORT", 3000)));
+        let web = answers(&local, &format!("http://127.0.0.1:{}/", port("WEB_PORT", 8080)));
+        let remote = phone.as_ref().is_none_or(|o| answers(&agent(), &format!("{}/api/health", o.trim_end_matches('/'))));
+        match (api, web, remote) {
+            (true, true, true) => State::Up,
+            (false, false, _) => State::Down,
+            _ => State::Partial,
+        }
+    });
+    // shortcut: the version of the files on disk, not of the running process; they differ only
+    // between an upgrade and the restart. The server has no version route.
+    let version = version(p);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let fetch = || {
+        let text = agent().get(UPSTREAM).call().ok()?.body_mut().read_to_string().ok()?;
+        serde_json::from_str::<Value>(&text).ok()?["version"].as_str().map(String::from)
+    };
+    Status {
+        state,
+        update: upstream(&p.root, now, &fetch).filter(|u| is_newer(u, &version)),
+        version,
+        build: fs::read_to_string(p.resources.join("build.txt")).ok().map(|b| b.trim().to_string()),
+        last_sync: last_sync(&p.data()),
+        last_backup: backup::last_backup(p),
+        phone,
+        flow_problem: flow_problem(&p.root),
+    }
+}
+
+/// "5 minutes ago" etc.; `then` and `now` in unix seconds.
+pub fn ago(then: u64, now: u64) -> String {
+    match now.saturating_sub(then) {
+        s if s < 120 => "just now".into(),
+        s if s < 7200 => format!("{} minutes ago", s / 60),
+        s if s < 172_800 => format!("{} hours ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
+/// openGym's version in the app files.
+pub fn version(p: &Paths) -> String {
+    json(&p.server().join("api").join("package.json")).and_then(|j| j["version"].as_str().map(String::from)).unwrap_or_else(|| "unknown".into())
+}
+
+fn flow_problem(root: &Path) -> Option<String> {
+    let f: FlowState = serde_json::from_slice(&fs::read(root.join("last-flow.json")).ok()?).ok()?;
+    let at = f.steps.iter().find(|s| !matches!(s.state, StepState::Done(_))).filter(|_| !f.finished)?;
+    Some(format!("{} stopped at: {}", f.flow, at.title))
+}
+
+/// Same rule as the server's lastSyncOf: the later of the last push (state file) and the last pull.
+// shortcut: counts every device, the Mac's own scripts included; pulls are noted at most every 10 min.
+fn last_sync(data: &Path) -> Option<u64> {
+    let pushes = fs::read_dir(data).into_iter().flatten().flatten().filter(|e| {
+        let n = e.file_name().to_string_lossy().into_owned();
+        n.starts_with("state-") && n.ends_with(".json")
+    });
+    let pushes = pushes.filter_map(|e| e.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs()));
+    let db = json(&data.join("db.json"));
+    let users = db.as_ref().and_then(|d| d["users"].as_array()).into_iter().flatten();
+    let pulls = users.filter_map(|u| u["lastPull"].as_f64()).map(|ms| (ms / 1000.0) as u64);
+    pushes.chain(pulls).max()
+}
+
+/// openGym's latest version, asked at most once a day; `fetch` asks GitHub. A failed ask keeps the
+/// last answer and still waits a day, so an offline tray doesn't wait on GitHub every 30 s.
+fn upstream(root: &Path, now: u64, fetch: &dyn Fn() -> Option<String>) -> Option<String> {
+    let file = root.join(".upstream-check");
+    let cached = fs::read_to_string(&file).unwrap_or_default();
+    let mut lines = cached.lines();
+    let checked: u64 = lines.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let known = lines.next().filter(|v| !v.is_empty()).map(String::from);
+    if now.saturating_sub(checked) < DAY {
+        return known;
+    }
+    let version = fetch().or(known);
+    let _ = fs::write(&file, format!("{now}\n{}\n", version.as_deref().unwrap_or_default()));
+    version
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::temp;
+    use std::cell::Cell;
+    use std::fs;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    fn now() -> u64 {
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()
+    }
+
+    #[test]
+    fn last_sync_takes_latest() {
+        let p = temp("sync");
+        let d = p.data();
+        assert_eq!(last_sync(&d), None);
+        fs::create_dir_all(&d).unwrap();
+        let t1 = 1_790_000_000u64;
+        for (name, secs) in [("state-a.json", t1), ("state-b.json", t1 - 500), ("other.json", t1 + 9_000)] {
+            let f = fs::File::create(d.join(name)).unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        }
+        assert_eq!(last_sync(&d), Some(t1));
+        fs::write(d.join("db.json"), format!(r#"{{"users":[{{"lastPull":{}}},{{"name":"x"}},{{"lastPull":{}}}]}}"#, (t1 + 60) * 1000, (t1 - 60) * 1000)).unwrap();
+        assert_eq!(last_sync(&d), Some(t1 + 60));
+        fs::write(d.join("db.json"), r#"{"users":[{"lastPull":1000}]}"#).unwrap();
+        assert_eq!(last_sync(&d), Some(t1));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn status_down_without_env() {
+        let p = temp("status-down");
+        // A fresh check is cached, so this test never asks GitHub.
+        fs::write(p.root.join(".upstream-check"), format!("{}\n1.4.6\n", now())).unwrap();
+        fs::create_dir_all(p.server().join("api")).unwrap();
+        fs::write(p.server().join("api").join("package.json"), r#"{"name":"gym-api","version":"1.4.5"}"#).unwrap();
+        fs::write(p.resources.join("build.txt"), "1.4.5-2\n").unwrap();
+        fs::write(
+            p.root.join("last-flow.json"),
+            r#"{"flow":"Set-up","finished":false,"next":null,"steps":[
+                {"title":"Creating your settings","state":{"kind":"done","data":null},"detail":null},
+                {"title":"Downloading the exercise pictures from openGym","state":{"kind":"failed","data":"No internet"},"detail":null},
+                {"title":"Last","state":{"kind":"waiting"},"detail":null}]}"#,
+        )
+        .unwrap();
+        let s = read(&p);
+        assert_eq!(s.state, State::Down);
+        assert_eq!(s.version, "1.4.5");
+        assert_eq!(s.build.as_deref(), Some("1.4.5-2"));
+        assert_eq!(s.update.as_deref(), Some("1.4.6"));
+        assert_eq!(s.phone, None);
+        assert_eq!(s.last_backup, None);
+        assert_eq!(s.flow_problem.as_deref(), Some("Set-up stopped at: Downloading the exercise pictures from openGym"));
+        let json = serde_json::to_value(&s).unwrap();
+        assert_eq!(json["state"], "down");
+        // A finished flow is no problem; nothing installed reads as "unknown".
+        fs::write(p.root.join("last-flow.json"), r#"{"flow":"Set-up","finished":true,"next":null,"steps":[]}"#).unwrap();
+        fs::remove_dir_all(p.server()).unwrap();
+        let s = read(&p);
+        assert_eq!((s.flow_problem, s.version.as_str()), (None, "unknown"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn status_up_and_partial() {
+        let p = temp("status-up");
+        fs::write(p.root.join(".upstream-check"), format!("{}\n\n", now())).unwrap();
+        // Stand-ins for the API and web.mjs on free ports.
+        let serve = || {
+            let s = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let port = s.server_addr().to_ip().unwrap().port();
+            std::thread::spawn(move || {
+                for r in s.incoming_requests() {
+                    let _ = r.respond(tiny_http::Response::from_string("ok"));
+                }
+            });
+            port
+        };
+        let (api, web) = (serve(), serve());
+        fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\nORIGIN=http://localhost:{web}\n")).unwrap();
+        assert_eq!(read(&p).state, State::Up);
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        fs::write(p.env_file(), format!("PORT={closed}\nWEB_PORT={web}\n")).unwrap();
+        assert_eq!(read(&p).state, State::Partial);
+        // Up here but the phone address fails: partial, never down.
+        fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\nORIGIN=https://127.0.0.1:{closed}\n")).unwrap();
+        let s = read(&p);
+        assert_eq!((s.state, s.phone.as_deref()), (State::Partial, Some(format!("https://127.0.0.1:{closed}").as_str())));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn upstream_cached_for_a_day() {
+        let p = temp("upstream");
+        let calls = Cell::new(0);
+        let answer = Cell::new(Some("1.4.6"));
+        let fetch = || {
+            calls.set(calls.get() + 1);
+            answer.get().map(String::from)
+        };
+        let t = 1_790_000_000;
+        assert_eq!(upstream(&p.root, t, &fetch).as_deref(), Some("1.4.6"));
+        assert_eq!(upstream(&p.root, t + 3600, &fetch).as_deref(), Some("1.4.6"));
+        assert_eq!(calls.get(), 1, "asked once a day");
+        // Offline the next day: keep the last answer, and don't ask again for a day.
+        answer.set(None);
+        assert_eq!(upstream(&p.root, t + 86_400, &fetch).as_deref(), Some("1.4.6"));
+        assert_eq!(upstream(&p.root, t + 86_400 + 60, &fetch).as_deref(), Some("1.4.6"));
+        assert_eq!(calls.get(), 2);
+        answer.set(Some("1.4.7"));
+        assert_eq!(upstream(&p.root, t + 2 * 86_400 + 1, &fetch).as_deref(), Some("1.4.7"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+}

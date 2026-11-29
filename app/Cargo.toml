@@ -1,0 +1,36 @@
+[package]
+name = "opengym-server"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+tray = ["dep:tray-icon", "dep:tao", "dep:png", "dep:notify-rust"]
+
+[[bin]]
+name = "opengym-server"
+path = "src/bin/opengym-server.rs"
+
+[[bin]]
+name = "opengym-server-tray"
+path = "src/bin/opengym-server-tray.rs"
+required-features = ["tray"]
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+flate2 = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tar = { version = "0.4", default-features = false }
+tiny_http = "0.12"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+png = { version = "0.18", optional = true }
+tao = { version = "0.38", optional = true }
+tray-icon = { version = "0.27", optional = true }
+
+# The Mac shows notifications through osascript, as the Swift app did.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+notify-rust = { version = "4", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

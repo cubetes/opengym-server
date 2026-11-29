@@ -1,0 +1,178 @@
+# Builds and tests openGym Server on every system it ships for. Nothing is published from here.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: openGym tag to build (default build/OPENGYM_TAG)
+        required: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # openGym's server folder is the same on every system (no native modules): made once.
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - id: tag
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          TAG=${TAG_INPUT:-$(cat build/OPENGYM_TAG)}
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "not a tag: $TAG"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+      - run: build/prepare-server.sh "${{ steps.tag.outputs.tag }}" "$RUNNER_TEMP/prepared"
+      # A tar keeps what an artifact upload would lose (permissions, links).
+      - run: cd "$RUNNER_TEMP" && tar -czf prepared.tgz prepared
+      - uses: actions/upload-artifact@v4
+        with:
+          name: prepared
+          path: ${{ runner.temp }}/prepared.tgz
+
+  package:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: windows-latest, target: windows-x64 }
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: prepared
+          path: ${{ runner.temp }}
+      # Relative names: GNU tar on Windows reads "D:" as a remote host.
+      - run: cd "$RUNNER_TEMP" && tar -xzf prepared.tgz
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -yq libgtk-3-dev libxdo-dev libayatana-appindicator3-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --manifest-path app/Cargo.toml --features tray
+      - run: build/package.sh ${{ matrix.target }} "$RUNNER_TEMP/prepared" ${{ github.run_number }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: out/*
+
+  # Install the package, check it like a release, sign up and save a workout, uninstall.
+  e2e:
+    needs: [prepare, package]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: windows-latest, target: windows-x64 }
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      OPENGYM_SERVER_NO_AUTOSTART: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-${{ matrix.target }}
+          path: ${{ runner.temp }}/pkg
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: Expand-Archive -Path (Get-Item "$env:RUNNER_TEMP\pkg\*.zip").FullName -DestinationPath $env:RUNNER_TEMP
+      - name: Unpack
+        run: |
+          T=$RUNNER_TEMP
+          [ "$RUNNER_OS" = Windows ] && T=$(cygpath -m "$RUNNER_TEMP")
+          case $RUNNER_OS in
+            macOS)
+              mkdir -p "$T/mnt"
+              hdiutil attach -readonly -nobrowse -mountpoint "$T/mnt" "$T"/pkg/*.dmg
+              cp -R "$T/mnt/openGym Server.app" "$T/"
+              hdiutil detach "$T/mnt"
+              EXE="$T/openGym Server.app/Contents/MacOS/opengym-server" RES="$T/openGym Server.app/Contents/Resources" ;;
+            Windows) EXE="$T/openGym Server/opengym-server.exe" RES="$T/ogs/app" ;;
+            Linux)
+              tar -xzf "$T"/pkg/*.tar.gz -C "$T"
+              EXE="$T/opengym-server/opengym-server" RES="$T/ogs/app" ;;
+          esac
+          { echo "OPENGYM_SERVER_HOME=$T/ogs"; echo "EXE=$EXE"; echo "RES=$RES"; } >> "$GITHUB_ENV"
+      - run: '"$EXE" setup --local'
+      - name: Status, release checks, sign-up
+        run: |
+          "$EXE" status
+          WEB=$(sed -n 's/^WEB_PORT=//p' "$OPENGYM_SERVER_HOME/.env" | tr -d '\r')
+          API=$(sed -n 's/^PORT=//p' "$OPENGYM_SERVER_HOME/.env" | tr -d '\r')
+          node test/server-check.mjs "$WEB" "$API" "$RES" "$OPENGYM_SERVER_HOME"
+          # localhost, not 127.0.0.1: passkeys are tied to RP_ID=localhost.
+          node test/e2e.mjs "http://localhost:$WEB" "${{ needs.prepare.outputs.tag }}"
+      - if: always()
+        run: '"$EXE" uninstall --yes'
+      - name: Nothing left running
+        if: always()
+        run: |
+          left() {
+            if [ "$RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.ProcessId -ne \$PID -and \$_.CommandLine -like '*$OPENGYM_SERVER_HOME*' } | ForEach-Object { \$_.CommandLine }"
+            else
+              pgrep -fl "$OPENGYM_SERVER_HOME" || true
+            fi
+          }
+          # Windows removes the app folder a few seconds after uninstall exits.
+          for _ in $(seq 30); do [ -z "$(left)" ] && exit 0; sleep 1; done
+          echo "Still running:"; left; exit 1
+
+  # The real start entry on Linux: a systemd user service with lingering. Not every runner has a
+  # user systemd; then this records "skipped" instead of failing.
+  systemd:
+    needs: [prepare, package]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: actions/download-artifact@v4
+        with:
+          name: package-linux-x64
+          path: ${{ runner.temp }}/pkg
+      - name: Set up, check, uninstall with systemd
+        run: |
+          tar -xzf "$RUNNER_TEMP"/pkg/*.tar.gz -C "$RUNNER_TEMP"
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR=/run/user/$(id -u); export XDG_RUNTIME_DIR
+          export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus
+          for _ in $(seq 20); do systemctl --user show-environment >/dev/null 2>&1 && break; sleep 1; done
+          if ! systemctl --user show-environment >/dev/null 2>&1; then
+            echo "::notice::systemd check skipped: this runner has no user systemd"
+            exit 0
+          fi
+          ROOT=$HOME/.local/share/opengym-server
+          "$RUNNER_TEMP/opengym-server/opengym-server" setup --local
+          systemctl --user is-active opengym-server.service
+          "$HOME/.local/bin/opengym-server" status
+          WEB=$(sed -n 's/^WEB_PORT=//p' "$ROOT/.env") API=$(sed -n 's/^PORT=//p' "$ROOT/.env")
+          node test/server-check.mjs "$WEB" "$API" "$ROOT/app" "$ROOT"
+          "$HOME/.local/bin/opengym-server" uninstall --yes
+          [ ! -e "$HOME/.config/systemd/user/opengym-server.service" ] || { echo "the unit is still there"; exit 1; }
+          [ ! -e "$HOME/.local/bin/opengym-server" ] || { echo "the command link is still there"; exit 1; }
+          for _ in $(seq 10); do pgrep -fl "$ROOT" || exit 0; sleep 1; done
+          echo "still running"; exit 1

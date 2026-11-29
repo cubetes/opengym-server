@@ -1,0 +1,964 @@
+// The step lists people see: set-up, phone access, update, uninstall and the exercise pictures.
+// Each `*_steps` builder takes what it would otherwise look up on the system, so tests can fake it.
+use crate::autostart;
+use crate::media;
+use crate::paths::{Os, Paths};
+use crate::settings::{choose_ports, env_port, env_value, https_origin, with_origin};
+use crate::status::{agent, answers, local_agent};
+use crate::steps::{Flow, Step, StepResult};
+use crate::tailscale::{self, PhoneStatus, our_serve_port, serve_port};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const MEDIA_BASE: &str = "https://codeload.github.com";
+const TS_HELP: &str = "Install Tailscale from https://tailscale.com/download and sign in, then try again.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Local,
+    Headless,
+}
+
+impl Mode {
+    /// Headless on a Linux computer without a screen, else Local.
+    pub fn default_for(os: Os, var: &dyn Fn(&str) -> Option<String>) -> Mode {
+        let screen = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|k| var(k).is_some_and(|v| !v.is_empty()));
+        if os == Os::Linux && !screen { Mode::Headless } else { Mode::Local }
+    }
+}
+
+type Find = Box<dyn FnMut() -> Option<PathBuf> + Send>;
+
+/// What one Tailscale step learns for the next ones.
+#[derive(Default)]
+struct Found {
+    cli: PathBuf,
+    host: String,
+    port: u16,
+}
+
+type Shared = Arc<Mutex<Found>>;
+
+fn done(text: impl Into<String>) -> StepResult {
+    StepResult::Done(Some(text.into()))
+}
+
+fn result(r: Result<Option<String>, String>) -> StepResult {
+    r.map_or_else(StepResult::Failed, StepResult::Done)
+}
+
+fn env(p: &Paths) -> String {
+    fs::read_to_string(p.env_file()).unwrap_or_default()
+}
+
+fn test_home() -> bool {
+    std::env::var_os("OPENGYM_SERVER_HOME").is_some_and(|v| !v.is_empty())
+}
+
+/// The installed copy (Windows, Linux); a Mac app runs where it is.
+pub fn installed(p: &Paths) -> Paths {
+    if Os::current() == Os::Mac { p.clone() } else { Paths { resources: p.install.clone(), ..p.clone() } }
+}
+
+/// Polls `url` once a second until it answers 200 or `secs` pass.
+fn wait_up(url: &str, secs: u64, local: bool) -> bool {
+    let a = if local { local_agent() } else { agent() };
+    let t = Instant::now();
+    loop {
+        if answers(&a, url) {
+            return true;
+        }
+        if t.elapsed() >= Duration::from_secs(secs) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// .env rewritten in one go (owner-only on Unix), so a crash never leaves half a file.
+fn write_env(p: &Paths, text: &str) -> io::Result<()> {
+    let tmp = p.root.join(".env.new");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    io::Write::write_all(&mut o.open(&tmp)?, text.as_bytes())?;
+    fs::rename(&tmp, p.env_file())
+}
+
+/// The tray compares this with build.txt to tell an update from a first run.
+fn mark_installed(p: &Paths) {
+    if let Ok(b) = fs::read_to_string(p.resources.join("build.txt")) {
+        let _ = fs::write(p.root.join(".installed-build"), b);
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
+    fs::create_dir_all(to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let dest = to.join(e.file_name());
+        let kind = e.file_type()?;
+        if kind.is_dir() {
+            copy_dir(&e.path(), &dest)?;
+        } else if kind.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(e.path())?, &dest)?;
+            #[cfg(windows)]
+            fs::copy(e.path(), &dest).map(|_| ())?;
+        } else {
+            fs::copy(e.path(), &dest)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies the package to the App files folder: into `<install>.new`, then swapped in, so a failed
+/// copy leaves the old app working.
+fn install_files(p: &Paths) -> Result<Option<String>, String> {
+    if p.resources == p.install {
+        return Ok(Some("Already in place".into()));
+    }
+    let fail = |e: io::Error| format!("Couldn't copy the app to {}: {e}", p.install.display());
+    let (new, old) = (p.install.with_extension("new"), p.install.with_extension("old"));
+    let _ = fs::remove_dir_all(&new);
+    copy_dir(&p.resources, &new).map_err(fail)?;
+    // Windows can't replace files in use: the running server's go first.
+    let q = installed(p);
+    if autostart::is_running(&q) {
+        autostart::stop(&q)?;
+    }
+    let _ = fs::remove_dir_all(&old);
+    if p.install.exists() {
+        fs::rename(&p.install, &old).map_err(|e| format!("Couldn't replace the old app files: {e}. Quit the openGym Server icon and try again."))?;
+    }
+    if let Err(e) = fs::rename(&new, &p.install) {
+        let _ = fs::rename(&old, &p.install);
+        return Err(fail(e));
+    }
+    let _ = fs::remove_dir_all(&old);
+    let mut said = p.install.display().to_string();
+    if Os::current() == Os::Linux && !test_home() {
+        said = link_command(p).map_or_else(|e| format!("{said} · {e}"), |()| format!("{said} · `opengym-server` is in ~/.local/bin"));
+    }
+    Ok(Some(said))
+}
+
+#[cfg(unix)]
+fn command_link() -> Option<PathBuf> {
+    Some(std::env::home_dir()?.join(".local").join("bin").join("opengym-server"))
+}
+
+/// ~/.local/bin/opengym-server → the installed binary; anything else already there is kept.
+#[cfg(unix)]
+fn link_command(p: &Paths) -> Result<(), String> {
+    let link = command_link().ok_or("no home folder")?;
+    let target = installed(p).exe("opengym-server");
+    if link.symlink_metadata().is_ok_and(|m| !m.file_type().is_symlink()) {
+        return Err(format!("{} is something else, so it was left alone", link.display()));
+    }
+    let _ = fs::remove_file(&link);
+    let _ = fs::create_dir_all(link.parent().unwrap_or(Path::new("/")));
+    std::os::unix::fs::symlink(&target, &link).map_err(|e| format!("couldn't link {}: {e}", link.display()))
+}
+#[cfg(windows)]
+fn link_command(_p: &Paths) -> Result<(), String> {
+    Ok(())
+}
+
+fn app_files_step(title: &str, p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new(title, move |_| {
+        if Os::current() != Os::Mac {
+            return result(install_files(&p));
+        }
+        if test_home() {
+            return done("Test mode: the app runs where it is");
+        }
+        let home_apps = std::env::home_dir().map(|h| h.join("Applications"));
+        if p.resources.starts_with("/Applications") || home_apps.is_some_and(|h| p.resources.starts_with(h)) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed("Move openGym Server to Applications, then open it again.".into())
+        }
+    })
+}
+
+fn settings_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Creating your settings", move |_| {
+        let made = fs::create_dir_all(&p.root).and_then(|()| fs::create_dir_all(&p.logs)).and_then(|()| choose_ports(&p.env_file()));
+        match made {
+            Ok((api, web)) => done(format!("{} · server {api}, web page {web}", p.root.display())),
+            Err(e) => StepResult::Failed(format!("Couldn't write the settings in {}: {e}", p.root.display())),
+        }
+    })
+}
+
+fn autostart_step(p: &Paths, headless: bool) -> Step {
+    let p = p.clone();
+    Step::new("Setting it to start by itself", move |_| {
+        let when = if headless { "It starts by itself when the computer starts" } else { "It starts by itself when you log in" };
+        result(autostart::install(&p, headless).map(|note| Some(note.unwrap_or_else(|| when.into()))))
+    })
+}
+
+fn restart_step(title: &str, p: &Paths) -> Step {
+    let p = p.clone();
+    // A restart, so settings changed on the way are read again.
+    Step::new(title, move |_| result(autostart::restart(&p).map(|()| None)))
+}
+
+fn wait_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Waiting for openGym to answer", move |_| {
+        let e = env(&p);
+        let (api, web) = (env_port(&e, "PORT", 3000), env_port(&e, "WEB_PORT", 8080));
+        // The first start prepares the exercise library; on a small computer that takes a while.
+        if wait_up(&format!("http://127.0.0.1:{api}/api/health"), 90, true) && wait_up(&format!("http://127.0.0.1:{web}/"), 30, true) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed(format!("openGym didn't answer. The logs in {} may say why.", p.logs.display()))
+        }
+    })
+}
+
+fn media_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Downloading the exercise pictures from openGym", move |c| {
+        let Some((commit, tree)) = fs::read_to_string(p.resources.join("media-source.txt")).ok().and_then(|t| media::media_source(&t)) else {
+            return StepResult::Failed("This copy of the app doesn't say which pictures it needs.".into());
+        };
+        if !media::media_needed(media::installed_media(&p).as_deref(), Some(&tree)) {
+            return done("Already up to date");
+        }
+        result(media::download_media(&p, &commit, &tree, MEDIA_BASE, &mut |s| c.detail(s)).map(|()| None))
+    })
+}
+
+fn finding_step(p: &Paths, f: &Shared, mut find: Find) -> Step {
+    let (p, f) = (p.clone(), f.clone());
+    Step::new("Finding Tailscale", move |_| {
+        if !p.env_file().exists() {
+            return StepResult::Failed("There are no settings yet. Run `opengym-server setup` first.".into());
+        }
+        let Some(cli) = find() else { return StepResult::Failed(TS_HELP.into()) };
+        f.lock().unwrap().cli = cli.clone();
+        done(cli.display().to_string())
+    })
+}
+
+fn signed_in_step(f: &Shared) -> Step {
+    let f = f.clone();
+    Step::new("Checking Tailscale is signed in with HTTPS on", move |_| {
+        let cli = f.lock().unwrap().cli.clone();
+        let status = tailscale::json(&cli, &["status", "--json"]);
+        match tailscale::phone_status(Some(&cli), status.as_ref(), None, 0) {
+            PhoneStatus::Ready => {
+                let host = status.as_ref().and_then(tailscale::dns_name).unwrap_or_default();
+                f.lock().unwrap().host = host.clone();
+                done(host)
+            }
+            PhoneStatus::NotReady(m) => StepResult::Failed(format!("{m} Then try again.")),
+            _ => StepResult::Failed(TS_HELP.into()),
+        }
+    })
+}
+
+/// The HTTPS port openGym is (or would be) published on, and whether that entry exists already.
+fn plan_port(cli: &Path, web: u16) -> Result<(u16, bool), String> {
+    let s = tailscale::json(cli, &["serve", "status", "--json"]).ok_or("Couldn't read Tailscale Serve settings. Nothing was changed.")?;
+    if let Some(port) = our_serve_port(&s, web) {
+        return Ok((port, true));
+    }
+    serve_port(&s).map(|port| (port, false)).ok_or_else(|| "Tailscale Serve already uses ports 443, 8443 and 10000 here. Nothing was changed.".into())
+}
+
+fn accounts_step(p: &Paths, f: &Shared, assume_yes: bool) -> Step {
+    let (p, f) = (p.clone(), f.clone());
+    Step::new("Checking for accounts", move |c| {
+        if !tailscale::accounts_exist(&p) || assume_yes || c.confirmed() {
+            return StepResult::Done(None);
+        }
+        let (cli, host) = { let g = f.lock().unwrap(); (g.cli.clone(), g.host.clone()) };
+        let port = match plan_port(&cli, env_port(&env(&p), "WEB_PORT", 8080)) {
+            Ok((port, _)) => port,
+            Err(e) => return StepResult::Failed(e),
+        };
+        // Passkeys are tied to the address: no change, nothing to warn about.
+        if env_value(&env(&p), "ORIGIN").as_deref() == Some(https_origin(&host, port).as_str()) {
+            return done("The address stays the same");
+        }
+        StepResult::NeedsUser { message: "Passkeys made so far stop working; you will need to sign up again.".into(), action: "Continue anyway".into() }
+    })
+}
+
+fn publishing_step(p: &Paths, f: &Shared) -> Step {
+    let (p, f) = (p.clone(), f.clone());
+    Step::new("Publishing openGym on your Tailscale network", move |_| {
+        let cli = f.lock().unwrap().cli.clone();
+        let web = env_port(&env(&p), "WEB_PORT", 8080);
+        let (port, ours) = match plan_port(&cli, web) {
+            Ok(x) => x,
+            Err(e) => return StepResult::Failed(e),
+        };
+        if !ours {
+            let _ = crate::cmd::capture(&cli, &["serve", "--bg", &format!("--https={port}"), &format!("http://127.0.0.1:{web}")], Duration::from_secs(30));
+            // Read back: only Tailscale's own settings say whether it worked.
+            let now = tailscale::json(&cli, &["serve", "status", "--json"]);
+            if now.as_ref().and_then(|s| our_serve_port(s, web)) != Some(port) {
+                let linux = if Os::current() == Os::Linux { " On Linux, also run `sudo tailscale set --operator=$USER` once." } else { "" };
+                return StepResult::Failed(format!("Tailscale wouldn't publish openGym. Check that HTTPS is on in your Tailscale admin console.{linux}"));
+            }
+        }
+        f.lock().unwrap().port = port;
+        done(if port == 443 { "The standard address".to_string() } else { format!("Port {port} (another app already uses the standard one)") })
+    })
+}
+
+fn saving_step(p: &Paths, f: &Shared) -> Step {
+    let (p, f) = (p.clone(), f.clone());
+    Step::new("Saving the new address", move |_| {
+        let (host, port) = { let g = f.lock().unwrap(); (g.host.clone(), g.port) };
+        match write_env(&p, &with_origin(&env(&p), &host, port)) {
+            Ok(()) => done(https_origin(&host, port)),
+            Err(e) => StepResult::Failed(format!("Couldn't save the settings: {e}")),
+        }
+    })
+}
+
+fn address_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Checking the address answers", move |_| {
+        let o = env_value(&env(&p), "ORIGIN").unwrap_or_default();
+        // The first time, Tailscale is still getting this computer's certificate.
+        if wait_up(&format!("{}/api/health", o.trim_end_matches('/')), 90, false) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed("The Tailscale address doesn't answer yet. Try again in a minute.".into())
+        }
+    })
+}
+
+pub fn setup_steps(p: &Paths, mode: Mode, find: Find) -> Vec<Step> {
+    let q = installed(p);
+    let headless = mode == Mode::Headless;
+    let f = Shared::default();
+    let mut steps = vec![app_files_step("Installing the app files", p), settings_step(&q)];
+    if headless {
+        steps.extend([finding_step(&q, &f, find), signed_in_step(&f), publishing_step(&q, &f), saving_step(&q, &f)]);
+    }
+    steps.extend([autostart_step(&q, headless), restart_step("Starting the server", &q), wait_step(&q), media_step(&q)]);
+    if headless {
+        steps.push(address_step(&q));
+    }
+    steps
+}
+
+pub fn setup(p: &Paths, mode: Mode) -> Flow {
+    let q = installed(p);
+    Flow::new("Set-up", setup_steps(p, mode, Box::new(tailscale::current_cli)), &p.root).with_next(move || {
+        mark_installed(&q);
+        let o = env_value(&env(&q), "ORIGIN").unwrap_or_default();
+        match mode {
+            Mode::Headless => format!("Open {o} on your phone or computer."),
+            Mode::Local if o.starts_with("https://") => format!("openGym is running: {o}"),
+            Mode::Local => "Open openGym. Turn on phone access before you sign up.".into(),
+        }
+    })
+}
+
+pub fn phone_steps(p: &Paths, assume_yes: bool, find: Find) -> Vec<Step> {
+    let f = Shared::default();
+    vec![
+        finding_step(p, &f, find),
+        signed_in_step(&f),
+        accounts_step(p, &f, assume_yes),
+        publishing_step(p, &f),
+        saving_step(p, &f),
+        restart_step("Restarting the server", p),
+        address_step(p),
+    ]
+}
+
+pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
+    let q = p.clone();
+    Flow::new("Phone access", phone_steps(p, assume_yes, Box::new(tailscale::current_cli)), &p.root).with_next(move || {
+        let o = env_value(&env(&q), "ORIGIN").unwrap_or_default();
+        format!("Phone access is on: {o}\nOpen it on your phone (signed in to the same Tailscale) and create your account there.")
+    })
+}
+
+pub fn upgrade(p: &Paths) -> Flow {
+    let q = installed(p);
+    let mut steps = Vec::new();
+    if q.resources != p.resources {
+        steps.push(app_files_step("Installing the new app files", p));
+    }
+    steps.extend([restart_step("Restarting the server", &q), wait_step(&q), media_step(&q)]);
+    let r = q.clone();
+    Flow::new("Update", steps, &p.root).with_next(move || {
+        mark_installed(&r);
+        let v = crate::status::version(&r);
+        format!("openGym Server is up to date: version {v}.")
+    })
+}
+
+pub fn media(p: &Paths) -> Flow {
+    Flow::new("Exercise pictures", vec![media_step(p)], &p.root).with_next(|| "The exercise pictures are ready.".into())
+}
+
+fn serve_off_step(p: &Paths, mut find: Find) -> Step {
+    let p = p.clone();
+    Step::new("Removing phone access", move |_| {
+        let Some(cli) = find() else { return done("Tailscale isn't installed") };
+        let Some(web) = env_value(&env(&p), "WEB_PORT").and_then(|v| v.parse::<u16>().ok()) else { return done("Nothing to remove") };
+        let read = || tailscale::json(&cli, &["serve", "status", "--json"]);
+        let Some(s) = read() else { return done("Couldn't read Tailscale's settings; nothing was changed there") };
+        // Only our own entry: someone else's on another port is never touched.
+        let Some(port) = our_serve_port(&s, web) else { return done("It wasn't on") };
+        let _ = crate::cmd::capture(&cli, &["serve", &format!("--https={port}"), "off"], Duration::from_secs(30));
+        if read().is_some_and(|s| our_serve_port(&s, web).is_none()) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed(format!("Tailscale still publishes openGym on port {port}. Remove it with: tailscale serve --https={port} off"))
+        }
+    })
+}
+
+/// Moves the Mac app to the Bin, or deletes the installed folder (Windows: just after we exit,
+/// since a running program's files can't be deleted there).
+fn remove_app(p: &Paths) -> Result<Option<String>, String> {
+    match Os::current() {
+        Os::Mac => {
+            if test_home() {
+                return Ok(Some("Test mode: the app was left where it is".into()));
+            }
+            let app = p.resources.parent().and_then(Path::parent).filter(|a| a.extension().is_some_and(|x| x == "app")).ok_or("This isn't an installed app.")?;
+            let script = ["-e", "on run argv", "-e", "tell application \"Finder\" to delete (POSIX file (item 1 of argv) as alias)", "-e", "end run"];
+            let app = app.to_string_lossy();
+            let mut args = script.to_vec();
+            args.push(&app);
+            match crate::cmd::capture("osascript", &args, Duration::from_secs(60)) {
+                Some((true, _)) => Ok(Some("Moved to the Bin".into())),
+                _ => Err(format!("Couldn't move {app} to the Bin. Drag it there yourself.")),
+            }
+        }
+        Os::Windows => remove_later(&p.install).map(|()| Some("It is removed in a few seconds".into())),
+        Os::Linux => {
+            match fs::remove_dir_all(&p.install) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(format!("Couldn't remove {}: {e}", p.install.display())),
+                _ => {}
+            }
+            #[cfg(unix)]
+            if let Some(link) = command_link().filter(|l| !test_home() && fs::read_link(l).is_ok_and(|t| t.starts_with(&p.install))) {
+                let _ = fs::remove_file(link);
+            }
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn remove_later(dir: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    // `ping` waits without a console (`timeout` needs one); raw, because cmd reads its own quotes.
+    let line = format!("/C \"ping -n 4 127.0.0.1 >nul & rmdir /S /Q \"{}\"\"", dir.display());
+    let mut c = std::process::Command::new("cmd");
+    c.raw_arg(line).creation_flags(0x0000_0008 | 0x0800_0000 | 0x0000_0200);
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.spawn().map(|_| ()).map_err(|e| format!("Couldn't remove {}: {e}", dir.display()))
+}
+#[cfg(not(windows))]
+fn remove_later(dir: &Path) -> Result<(), String> {
+    fs::remove_dir_all(dir).map_err(|e| format!("Couldn't remove {}: {e}", dir.display()))
+}
+
+pub fn uninstall_steps(p: &Paths, find: Find) -> Vec<Step> {
+    let (root, p1, p2, p3) = (p.root.clone(), p.clone(), p.clone(), p.clone());
+    vec![
+        Step::new("Confirm", move |c| {
+            if c.confirmed() {
+                return StepResult::Done(None);
+            }
+            StepResult::NeedsUser { message: format!("This stops openGym Server and removes the app. Your workouts stay in {}.", root.display()), action: "Uninstall".into() }
+        }),
+        serve_off_step(p, find),
+        Step::new("Stopping the server", move |_| {
+            if !autostart::is_running(&p1) {
+                return done("It wasn't running");
+            }
+            result(autostart::stop(&p1).map(|()| None))
+        }),
+        Step::new("Removing the start entries", move |_| result(autostart::remove(&p2).map(|()| None))),
+        Step::new("Removing the app", move |_| result(remove_app(&p3))),
+    ]
+}
+
+pub fn uninstall(p: &Paths) -> Flow {
+    let root = p.root.clone();
+    Flow::new("Uninstall", uninstall_steps(p, Box::new(tailscale::current_cli)), &p.root)
+        .with_next(move || format!("openGym Server is removed. Your workouts are still in {}; delete that folder if you want them gone.", root.display()))
+}
+
+/// The owner's .env for the app: his values, the ports his old start entry set outside the file,
+/// and no DATA_DIR (the app has its own). A rehearsal only moves the ports off his.
+fn adopt_env(his: &str, rehearse: bool, free: &dyn Fn(u16) -> bool) -> String {
+    let kept: String = his.split_inclusive('\n').filter(|l| !l.trim_start().starts_with("DATA_DIR=")).collect();
+    let (api, web) = if rehearse {
+        let api = crate::settings::first_free(3100, None, free);
+        (api, crate::settings::first_free(8180, Some(api), free))
+    } else {
+        (env_port(his, "PORT", 3000), env_port(his, "WEB_PORT", 8080))
+    };
+    let proxy = env_value(his, "TRUST_PROXY").unwrap_or_else(|| "1".into());
+    crate::settings::set_values(&kept, &[("PORT", &api.to_string()), ("WEB_PORT", &web.to_string()), ("TRUST_PROXY", &proxy)])
+}
+
+/// Files and bytes under `dir`.
+fn tally(dir: &Path) -> io::Result<(u64, u64)> {
+    let mut t = (0, 0);
+    for e in fs::read_dir(dir)? {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            let (n, b) = tally(&e.path())?;
+            t = (t.0 + n, t.1 + b);
+        } else {
+            t = (t.0 + 1, t.1 + e.path().symlink_metadata()?.len());
+        }
+    }
+    Ok(t)
+}
+
+/// Copies `from` to `to` through a `.partial` folder, checked file for file; an existing `to`
+/// (a first start's empty data) is kept aside as `data.before-move`.
+fn copy_data(from: &Path, to: &Path) -> io::Result<(u64, u64)> {
+    let partial = to.with_file_name("data.partial");
+    let _ = fs::remove_dir_all(&partial);
+    copy_dir(from, &partial)?;
+    let (want, got) = (tally(from)?, tally(&partial)?);
+    if want != got {
+        return Err(io::Error::other(format!("the copy has {} files ({} bytes), the original {} ({} bytes)", got.0, got.1, want.0, want.1)));
+    }
+    if to.exists() {
+        let aside = to.with_file_name("data.before-move");
+        let _ = fs::remove_dir_all(&aside);
+        fs::rename(to, aside)?;
+    }
+    fs::rename(&partial, to)?;
+    Ok(got)
+}
+
+fn users(db: &Path) -> Option<usize> {
+    let v: serde_json::Value = serde_json::from_slice(&fs::read(db).ok()?).ok()?;
+    v["users"].as_array().map(Vec::len)
+}
+
+#[cfg(unix)]
+fn uid() -> u32 {
+    unsafe { libc::getuid() }
+}
+#[cfg(windows)]
+fn uid() -> u32 {
+    0
+}
+
+const OLD_JOBS: [&str; 2] = ["ch.opengym.api", "ch.opengym.web"];
+
+/// The commands that turn the owner's old server back on.
+fn undo_old_jobs(u: u32) -> String {
+    OLD_JOBS.iter().map(|j| format!("  launchctl enable gui/{u}/{j}; launchctl bootstrap gui/{u} ~/Library/LaunchAgents/{j}.plist\n")).collect()
+}
+
+pub fn adopt_steps(p: &Paths, checkout: &Path, rehearse: bool) -> Vec<Step> {
+    let old = checkout.to_path_buf();
+    let (o1, o2, o3, o4) = (old.clone(), old.clone(), old.clone(), old);
+    let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+    let mut steps = vec![
+        Step::new("Reading your current setup", move |_| {
+            if !o1.join(".env").is_file() {
+                return StepResult::Failed(format!("There is no .env in {}.", o1.display()));
+            }
+            let Some(n) = users(&o1.join("data").join("db.json")) else { return StepResult::Failed(format!("Couldn't read {}.", o1.join("data").join("db.json").display())) };
+            let files = tally(&o1.join("data")).map(|t| t.0).unwrap_or(0);
+            done(format!("{n} account{} · {files} files", if n == 1 { "" } else { "s" }))
+        }),
+        Step::new("Checking this app has no data of its own yet", move |_| {
+            if tailscale::accounts_exist(&p1) {
+                StepResult::Failed(format!("This app already has accounts in {}. Nothing was changed.", p1.data().display()))
+            } else {
+                StepResult::Done(None)
+            }
+        }),
+    ];
+    if !rehearse {
+        steps.push(Step::new("Stopping your old server", |_| {
+            for job in OLD_JOBS {
+                let target = format!("gui/{}/{job}", uid());
+                // Not loaded is fine; disabled so it doesn't come back at the next login. Its plist stays.
+                let _ = crate::cmd::capture("launchctl", &["bootout", &target], Duration::from_secs(30));
+                if !matches!(crate::cmd::capture("launchctl", &["disable", &target], Duration::from_secs(30)), Some((true, _))) {
+                    return StepResult::Failed(format!("Couldn't disable {job}."));
+                }
+            }
+            let t = Instant::now();
+            while ![3000, 8080].iter().all(|&port| crate::settings::is_port_free(port)) {
+                if t.elapsed() > Duration::from_secs(15) {
+                    return StepResult::Failed("The old server stopped, but ports 3000 and 8080 are still in use.".into());
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            // Said now: if a later step fails, the old server stays off until these are run.
+            done(format!("Stopped and turned off; its files are kept. To turn it back on:\n{}", undo_old_jobs(uid()).trim_end()))
+        }));
+    }
+    steps.extend([
+        Step::new("Copying your data", move |_| {
+            if autostart::is_running(&p2)
+                && let Err(e) = autostart::stop(&p2)
+            {
+                return StepResult::Failed(e);
+            }
+            match fs::create_dir_all(&p2.root).and_then(|()| copy_data(&o2.join("data"), &p2.data())) {
+                Ok((n, b)) => done(format!("{n} files, {:.1} MB · the original stays where it is", b as f64 / 1e6)),
+                Err(e) => StepResult::Failed(format!("Couldn't copy your data: {e}")),
+            }
+        }),
+        Step::new("Writing the settings", move |_| {
+            let his = fs::read_to_string(o3.join(".env")).unwrap_or_default();
+            let made = fs::create_dir_all(&p3.logs).and_then(|()| write_env(&p3, &adopt_env(&his, rehearse, &crate::settings::is_port_free)));
+            match made {
+                Ok(()) => {
+                    let e = env(&p3);
+                    done(format!("server {}, web page {}", env_port(&e, "PORT", 3000), env_port(&e, "WEB_PORT", 8080)))
+                }
+                Err(e) => StepResult::Failed(format!("Couldn't write the settings: {e}")),
+            }
+        }),
+    ]);
+    if rehearse {
+        steps.push(Step::new("Setting it to start by itself", |_| done("Rehearsal: skipped")));
+        steps.push(Step::new("Starting the server", move |_| result(autostart::ensure_running(&p4).map(|()| None))));
+    } else {
+        steps.extend([autostart_step(p, false), restart_step("Starting the server", p)]);
+    }
+    steps.extend([
+        wait_step(p),
+        Step::new("Checking your data came across", move |_| {
+            let (want, got) = (users(&o4.join("data").join("db.json")), users(&p5.data().join("db.json")));
+            if want != got {
+                return StepResult::Failed(format!("The app sees {} accounts, your old server had {}.", got.unwrap_or(0), want.unwrap_or(0)));
+            }
+            if !rehearse {
+                let o = env_value(&env(&p5), "ORIGIN").unwrap_or_default();
+                if !wait_up(&format!("{}/api/health", o.trim_end_matches('/')), 60, false) {
+                    return StepResult::Failed(format!("{o} doesn't answer."));
+                }
+            }
+            done(format!("{} account{} · openGym answers", got.unwrap_or(0), if got == Some(1) { "" } else { "s" }))
+        }),
+        media_step(p),
+    ]);
+    steps
+}
+
+/// Why `adopt` can't run here: Mac only; a rehearsal never in the real data folder, the real move never in a test one.
+pub fn adopt_refusal(rehearse: bool) -> Option<&'static str> {
+    if Os::current() != Os::Mac {
+        Some("adopt is for macOS only.")
+    } else if rehearse && !test_home() {
+        Some("A rehearsal needs OPENGYM_SERVER_HOME set to a test folder.")
+    } else if !rehearse && test_home() {
+        Some("The real move can't use OPENGYM_SERVER_HOME.")
+    } else {
+        None
+    }
+}
+
+/// Moves the owner's own install (a checkout run by launchd) into this app, by copying. Mac only.
+pub fn adopt(p: &Paths, checkout: &Path, rehearse: bool) -> Flow {
+    let q = p.clone();
+    Flow::new("Move your server", adopt_steps(p, checkout, rehearse), &p.root).with_next(move || {
+        let e = env(&q);
+        if rehearse {
+            return format!("Rehearsal done: the copy runs at http://localhost:{}. Your old server wasn't touched.\nStop the copy with `opengym-server stop`.", env_port(&e, "WEB_PORT", 8080));
+        }
+        let (u, o, l) = (uid(), env_value(&e, "ORIGIN").unwrap_or_default(), autostart::LABEL);
+        format!(
+            "openGym now runs in this app at {o}. Sign in on your phone to check.\nTo go back:\n  launchctl bootout gui/{u}/{l}; rm ~/Library/LaunchAgents/{l}.plist\n{}",
+            undo_old_jobs(u)
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::temp;
+    #[cfg(unix)]
+    use crate::steps::run_in_terminal;
+    use crate::steps::StepState;
+
+    fn titles(steps: &[Step]) -> Vec<&str> {
+        steps.iter().map(|s| s.title.as_str()).collect()
+    }
+
+    fn no_tailscale() -> Find {
+        Box::new(|| None)
+    }
+
+    /// Swaps the bodies that would touch this computer (start entries, the server, the network) for "done".
+    fn fake(mut steps: Vec<Step>, titles: &[&str]) -> Vec<Step> {
+        for s in steps.iter_mut().filter(|s| titles.contains(&s.title.as_str())) {
+            *s = Step::new(s.title.clone(), |_| StepResult::Done(Some("fake".into())));
+        }
+        steps
+    }
+
+    fn kinds(f: &Flow) -> Vec<&'static str> {
+        f.state()
+            .steps
+            .iter()
+            .map(|s| match s.state {
+                StepState::Waiting => "waiting",
+                StepState::Working { .. } => "working",
+                StepState::Done(_) => "done",
+                StepState::NeedsUser { .. } => "needs_user",
+                StepState::Failed(_) => "failed",
+            })
+            .collect()
+    }
+
+    #[test]
+    fn setup_local_titles() {
+        let p = temp("flow-local");
+        assert_eq!(
+            titles(&setup_steps(&p, Mode::Local, no_tailscale())),
+            [
+                "Installing the app files",
+                "Creating your settings",
+                "Setting it to start by itself",
+                "Starting the server",
+                "Waiting for openGym to answer",
+                "Downloading the exercise pictures from openGym",
+            ]
+        );
+        let none = |_: &str| None;
+        let x11 = |k: &str| (k == "DISPLAY").then(|| ":0".to_string());
+        assert_eq!(Mode::default_for(Os::Linux, &none), Mode::Headless);
+        assert_eq!(Mode::default_for(Os::Linux, &x11), Mode::Local);
+        assert_eq!(Mode::default_for(Os::Mac, &none), Mode::Local);
+        assert_eq!(Mode::default_for(Os::Windows, &none), Mode::Local);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn setup_headless_has_tailscale_steps() {
+        let p = temp("flow-headless");
+        assert_eq!(
+            titles(&setup_steps(&p, Mode::Headless, no_tailscale())),
+            [
+                "Installing the app files",
+                "Creating your settings",
+                "Finding Tailscale",
+                "Checking Tailscale is signed in with HTTPS on",
+                "Publishing openGym on your Tailscale network",
+                "Saving the new address",
+                "Setting it to start by itself",
+                "Starting the server",
+                "Waiting for openGym to answer",
+                "Downloading the exercise pictures from openGym",
+                "Checking the address answers",
+            ]
+        );
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn headless_without_tailscale_fails_at_finding() {
+        let p = temp("flow-no-ts");
+        let steps = fake(setup_steps(&p, Mode::Headless, no_tailscale()), &["Installing the app files"]);
+        let f = Flow::new("Set-up", steps, &p.root);
+        f.run_from(0);
+        assert_eq!(&kinds(&f)[..4], ["done", "done", "failed", "waiting"]);
+        assert!(matches!(&f.state().steps[2].state, StepState::Failed(m) if m.contains("tailscale.com/download")));
+        // The settings were written before it stopped; nothing was started.
+        assert!(p.env_file().exists());
+        assert!(!autostart::is_running(&p));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn install_files_swaps_in_a_copy() {
+        let p = temp("flow-install");
+        fs::create_dir_all(p.resources.join("server")).unwrap();
+        fs::write(p.resources.join("server").join("web.mjs"), "new").unwrap();
+        fs::create_dir_all(&p.install).unwrap();
+        fs::write(p.install.join("old-only"), "old").unwrap();
+        let said = install_files(&p).unwrap().unwrap();
+        assert!(said.starts_with(&p.install.display().to_string()), "{said}");
+        assert_eq!(fs::read_to_string(p.install.join("server").join("web.mjs")).unwrap(), "new");
+        assert!(!p.install.join("old-only").exists());
+        assert!(!p.install.with_extension("new").exists() && !p.install.with_extension("old").exists());
+        assert_eq!(install_files(&Paths { resources: p.install.clone(), ..p.clone() }).unwrap().as_deref(), Some("Already in place"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    // A stand-in for the Tailscale CLI: answers from files in `dir`, logs every call to `dir/calls`.
+    #[cfg(unix)]
+    fn fake_cli(dir: &Path, serve: &str, serve_after_off: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let status = r#"{"BackendState":"Running","CertDomains":["m.t.ts.net"],"Self":{"DNSName":"m.t.ts.net."}}"#;
+        fs::write(dir.join("status.json"), status).unwrap();
+        fs::write(dir.join("serve.json"), serve).unwrap();
+        fs::write(dir.join("serve-after.json"), serve_after_off).unwrap();
+        let d = dir.display();
+        let script = format!(
+            "#!/bin/sh\necho \"$*\" >> '{d}/calls'\ncase \"$*\" in\n\"status --json\") cat '{d}/status.json' ;;\n\"serve status --json\") if [ -e '{d}/changed' ]; then cat '{d}/serve-after.json'; else cat '{d}/serve.json'; fi ;;\nserve*) touch '{d}/changed' ;;\nesac\n"
+        );
+        let cli = dir.join("tailscale");
+        fs::write(&cli, script).unwrap();
+        fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
+        cli
+    }
+
+    #[cfg(unix)]
+    fn calls(dir: &Path) -> String {
+        fs::read_to_string(dir.join("calls")).unwrap_or_default()
+    }
+
+    // Someone else's entry on 443 → 8080, and (optionally) ours on 8443 → 8081.
+    #[cfg(unix)]
+    fn serve_json(ours: bool) -> String {
+        let mine = if ours { r#","m.t.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}}"# } else { "" };
+        let tcp = if ours { r#","8443":{"HTTPS":true}"# } else { "" };
+        format!(r#"{{"TCP":{{"443":{{"HTTPS":true}}{tcp}}},"Web":{{"m.t.ts.net:443":{{"Handlers":{{"/":{{"Proxy":"http://127.0.0.1:8080"}}}}}}{mine}}}}}"#)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_refuses_with_accounts_unless_yes() {
+        let p = temp("flow-phone");
+        fs::write(p.env_file(), crate::settings::default_env(3001, 8081)).unwrap();
+        fs::create_dir_all(p.data()).unwrap();
+        fs::write(p.data().join("db.json"), r#"{"users":[{"id":"a"}]}"#).unwrap();
+        let cli = fake_cli(&p.root, &serve_json(false), &serve_json(true));
+        let system = ["Restarting the server", "Checking the address answers"];
+        let flow = |yes| {
+            let c = cli.clone();
+            Flow::new("Phone access", fake(phone_steps(&p, yes, Box::new(move || Some(c.clone()))), &system), &p.root)
+        };
+        let no = flow(false);
+        assert_eq!(run_in_terminal(&no, false), 1);
+        assert_eq!(kinds(&no)[..4], ["done", "done", "needs_user", "waiting"]);
+        assert!(!calls(&p.root).contains("--bg"), "nothing may change before the yes:\n{}", calls(&p.root));
+        assert!(env(&p).contains("ORIGIN=http://localhost:8081"));
+        let yes = flow(true);
+        assert_eq!(run_in_terminal(&yes, false), 0);
+        // 443 is someone else's: ours goes on the next free port, and the address follows.
+        assert!(calls(&p.root).contains("serve --bg --https=8443 http://127.0.0.1:8081\n"), "{}", calls(&p.root));
+        assert_eq!(env_value(&env(&p), "ORIGIN").as_deref(), Some("https://m.t.ts.net:8443"));
+        assert_eq!(env_value(&env(&p), "RP_ID").as_deref(), Some("m.t.ts.net"));
+        // Again with the same address: no warning, and our entry is reused, not added twice.
+        fs::remove_file(p.root.join("calls")).unwrap();
+        assert_eq!(run_in_terminal(&flow(false), false), 0);
+        assert!(!calls(&p.root).contains("--bg"), "{}", calls(&p.root));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn env_drops_data_dir() {
+        let his = "RP_ID=m.t.ts.net\nORIGIN=https://m.t.ts.net\nDATA_DIR=/old/data\nWEB_PORT=8080\n";
+        let e = adopt_env(his, false, &|_| true);
+        assert!(!e.contains("DATA_DIR"), "{e}");
+        // The old start entry set PORT and TRUST_PROXY outside the file: now they are in it.
+        assert_eq!(env_value(&e, "PORT").as_deref(), Some("3000"));
+        assert_eq!(env_value(&e, "WEB_PORT").as_deref(), Some("8080"));
+        assert_eq!(env_value(&e, "TRUST_PROXY").as_deref(), Some("1"));
+        assert_eq!(env_value(&e, "ORIGIN").as_deref(), Some("https://m.t.ts.net"));
+    }
+
+    #[test]
+    fn rehearse_changes_ports_only() {
+        let his = "# mine\nRP_ID=m.t.ts.net\nORIGIN=https://m.t.ts.net\nPORT=3000\nWEB_PORT=8080\nINVITE_ONLY=1\n";
+        let real = adopt_env(his, false, &|_| true);
+        let rehearsal = adopt_env(his, true, &|p| p != 3100);
+        assert_eq!(env_value(&rehearsal, "PORT").as_deref(), Some("3101"));
+        assert_eq!(env_value(&rehearsal, "WEB_PORT").as_deref(), Some("8180"));
+        let strip = |t: &str| t.lines().filter(|l| !l.starts_with("PORT=") && !l.starts_with("WEB_PORT=")).collect::<Vec<_>>().join("\n");
+        assert_eq!(strip(&rehearsal), strip(&real));
+        assert_eq!(strip(&real), strip(&format!("{his}TRUST_PROXY=1\n")));
+    }
+
+    #[test]
+    fn undo_restores_both_old_jobs() {
+        let t = undo_old_jobs(501);
+        for job in OLD_JOBS {
+            assert!(t.contains(&format!("launchctl enable gui/501/{job}; launchctl bootstrap gui/501 ~/Library/LaunchAgents/{job}.plist")), "{t}");
+        }
+    }
+
+    #[test]
+    fn refuses_when_target_has_users() {
+        let p = temp("flow-adopt");
+        let old = p.root.join("checkout");
+        fs::create_dir_all(old.join("data")).unwrap();
+        fs::write(old.join(".env"), "ORIGIN=https://m.t.ts.net\n").unwrap();
+        fs::write(old.join("data").join("db.json"), r#"{"users":[{"id":"old"}]}"#).unwrap();
+        fs::create_dir_all(p.data()).unwrap();
+        fs::write(p.data().join("db.json"), r#"{"users":[{"id":"new"}]}"#).unwrap();
+        let f = Flow::new("Move", adopt_steps(&p, &old, true), &p.root);
+        f.run_from(0);
+        assert_eq!(&kinds(&f)[..3], ["done", "failed", "waiting"]);
+        assert!(matches!(&f.state().steps[0].state, StepState::Done(Some(m)) if m.contains("1 account")));
+        // The app's own data is left as it was, and no settings were written.
+        assert!(fs::read_to_string(p.data().join("db.json")).unwrap().contains("new"));
+        assert!(!p.env_file().exists());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn copy_counts_match() {
+        let p = temp("flow-adopt-copy");
+        let old = p.root.join("old-data");
+        fs::create_dir_all(old.join("sub")).unwrap();
+        fs::write(old.join("db.json"), "{}").unwrap();
+        fs::write(old.join("sub").join("x"), "12345").unwrap();
+        fs::create_dir_all(p.data()).unwrap();
+        fs::write(p.data().join("db.json"), r#"{"users":[]}"#).unwrap();
+        assert_eq!(copy_data(&old, &p.data()).unwrap(), (2, 7));
+        assert_eq!(fs::read_to_string(p.data().join("sub").join("x")).unwrap(), "12345");
+        // The empty data folder a first start made is kept aside, not deleted.
+        assert!(p.root.join("data.before-move").join("db.json").exists());
+        assert!(!p.root.join("data.partial").exists());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_only_removes_our_serve_entry() {
+        let p = temp("flow-uninstall");
+        fs::write(p.env_file(), crate::settings::default_env(3001, 8081)).unwrap();
+        let system = ["Stopping the server", "Removing the start entries", "Removing the app"];
+        let run = |cli: PathBuf| {
+            let f = Flow::new("Uninstall", fake(uninstall_steps(&p, Box::new(move || Some(cli.clone()))), &system), &p.root);
+            run_in_terminal(&f, true)
+        };
+        assert_eq!(run(fake_cli(&p.root, &serve_json(true), &serve_json(false))), 0);
+        let c = calls(&p.root);
+        assert!(c.contains("serve --https=8443 off\n"), "{c}");
+        assert!(!c.contains("--https=443"), "someone else's entry was touched:\n{c}");
+        // Only someone else's entry: nothing is turned off.
+        fs::remove_file(p.root.join("calls")).unwrap();
+        fs::remove_file(p.root.join("changed")).unwrap();
+        assert_eq!(run(fake_cli(&p.root, &serve_json(false), &serve_json(false))), 0);
+        assert!(!calls(&p.root).contains("off"), "{}", calls(&p.root));
+        // Tailscale says ours is still there after "off": the step fails with the command to run.
+        fs::remove_file(p.root.join("calls")).unwrap();
+        assert_eq!(run(fake_cli(&p.root, &serve_json(true), &serve_json(true))), 1);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+}
