@@ -33,3 +33,7 @@ All four packages (Mac, Windows, Linux x64 and arm64) are built and tested by
 `.github/workflows/build.yml`.
 
 Tests: `cargo test --manifest-path app/Cargo.toml` and `node --test test/`.
+
+## Licence
+
+AGPL-3.0-or-later, the same as openGym. See `LICENSE`.
