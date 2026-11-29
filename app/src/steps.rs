@@ -168,21 +168,21 @@ impl Flow {
                 StepResult::NeedsUser { message, action } => (StepState::NeedsUser { message, action }, false),
                 StepResult::Failed(m) => (StepState::Failed(m), false),
             };
+            let last = go_on && k + 1 == r.steps.len();
+            let next = if last { r.next.as_mut().map(|f| f()) } else { None };
+            // One update: a reader never sees every step done but the flow not finished.
             update(&self.shared, |s| {
                 s.state.steps[k].state = state;
                 s.state.steps[k].detail = None;
                 s.started = None;
+                if last && s.state.steps.iter().all(|v| matches!(v.state, StepState::Done(_))) {
+                    s.state.finished = true;
+                    s.state.next = next;
+                }
             });
             if !go_on {
                 return;
             }
-        }
-        if self.state().steps.iter().all(|s| matches!(s.state, StepState::Done(_))) {
-            let next = r.next.as_mut().map(|f| f());
-            update(&self.shared, |s| {
-                s.state.finished = true;
-                s.state.next = next;
-            });
         }
     }
 }

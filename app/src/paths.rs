@@ -87,8 +87,8 @@ pub fn paths_for(os: Os, home: &Path, var: &dyn Fn(&str) -> Option<String>, reso
             Paths { resources, logs: local.join(NAME).join("logs"), backups: root.join("backups"), install: local.join("Programs").join(NAME), root }
         }
         Os::Linux => {
-            // The XDG spec says to ignore relative values.
-            let dir = |v: &str, parts: &[&str]| var(v).map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| under_home(parts));
+            // The XDG spec says to ignore relative values. Not is_absolute(): the tests run this on Windows too.
+            let dir = |v: &str, parts: &[&str]| var(v).filter(|p| p.starts_with('/')).map(PathBuf::from).unwrap_or_else(|| under_home(parts));
             let root = dir("XDG_DATA_HOME", &[".local", "share"]).join(LINUX_NAME);
             Paths { resources, logs: dir("XDG_STATE_HOME", &[".local", "state"]).join(LINUX_NAME), backups: root.join("backups"), install: root.join("app"), root }
         }
