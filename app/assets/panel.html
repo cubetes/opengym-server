@@ -37,7 +37,7 @@
 [data-kind=down] { --band: var(--band-down); --ink: var(--ink-down); --pie: 0; }
 
 * { box-sizing: border-box; }
-html, body { margin: 0; background: transparent; }
+html, body { margin: 0; background: transparent; overflow: hidden; }
 body {
   font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Cantarell, Ubuntu, system-ui, sans-serif;
   color: var(--fg); -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default;
@@ -206,6 +206,12 @@ function svg(path, size) {
   return s
 }
 
+// Puts `els` in `parent` in order, moving only what moved: a focused button that stays keeps its focus.
+function place(parent, els) {
+  els.forEach((el, i) => { if (parent.children[i] !== el) parent.insertBefore(el, parent.children[i] || null) })
+  while (parent.children.length > els.length) parent.lastElementChild.remove()
+}
+
 // Restarts a CSS animation on `el` (for a change seen again).
 function replay(el, cls) { el.classList.remove(cls); void el.getBoundingClientRect(); el.classList.add(cls) }
 
@@ -231,7 +237,8 @@ function cancelRestart() {
   size()
 }
 
-function size() { requestAnimationFrame(() => send('size:' + Math.ceil($('panel').getBoundingClientRect().height))) }
+// The layout height: the opening grow (a scale) must not shrink the window.
+function size() { requestAnimationFrame(() => send('size:' + Math.ceil($('panel').offsetHeight))) }
 
 // The tray says which system and on which side of the icon the panel sits (it grows from there).
 window.setup = function (o) {
@@ -279,14 +286,15 @@ window.render = function (s, extra) {
     } else if (had) had.remove()
     return el
   })
-  facts.replaceChildren(...rows)
+  place(facts, rows)
 
   const main = $('main')
   if (prev && prev.main.label !== s.main.label) replay(main, 'swap')
   fill(main, s.main, 15)
   const second = $('second')
-  second.replaceChildren(...s.second.map((b) => {
-    const el = document.createElement('button'); el.type = 'button'; el.className = 'second'
+  place(second, s.second.map((b, i) => {
+    let el = second.children[i]
+    if (!el) { el = document.createElement('button'); el.type = 'button'; el.className = 'second' }
     fill(el, b, 13)
     return el
   }))

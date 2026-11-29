@@ -32,6 +32,13 @@ test('Enter presses the focused button, so Restart still asks first', () => {
   assert.equal((script.match(/send\(['"]restart['"]\)/g) || []).length, 1)
 })
 
+test('the window is sized from the layout height, never a mid-animation (scaled) one, and never scrolls', () => {
+  // getBoundingClientRect includes the opening scale(.94): the window came out short, with scroll bars.
+  assert.match(script, /send\('size:' \+ Math\.ceil\(\$\('panel'\)\.offsetHeight\)/)
+  assert.doesNotMatch(script, /getBoundingClientRect\(\)\.height/)
+  assert.match(html, /html, body \{[^}]*overflow: hidden/)
+})
+
 test('Esc closes the panel', () => {
   assert.match(script, /key\s*===\s*['"]Escape['"]/)
   assert.match(script, /send\(['"]close['"]\)/)
