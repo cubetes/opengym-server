@@ -63,7 +63,7 @@ jobs:
       # Relative names: GNU tar on Windows reads "D:" as a remote host.
       - run: cd "$RUNNER_TEMP" && tar -xzf prepared.tgz
       - if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -yq libgtk-3-dev libxdo-dev libayatana-appindicator3-dev
+        run: sudo apt-get update -q && sudo apt-get install -yq libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test --manifest-path app/Cargo.toml --features tray
       - run: build/package.sh ${{ matrix.target }} "$RUNNER_TEMP/prepared" ${{ github.run_number }}

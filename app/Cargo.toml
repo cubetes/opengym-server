@@ -6,7 +6,7 @@ publish = false
 license = "AGPL-3.0-or-later"
 
 [features]
-tray = ["dep:tray-icon", "dep:tao", "dep:png", "dep:notify-rust"]
+tray = ["dep:tray-icon", "dep:tao", "dep:png", "dep:notify-rust", "dep:wry", "dep:window-vibrancy"]
 
 [[bin]]
 name = "opengym-server"
@@ -28,6 +28,8 @@ ureq = { version = "3", default-features = false, features = ["rustls"] }
 png = { version = "0.18", optional = true }
 tao = { version = "0.38", optional = true }
 tray-icon = { version = "0.27", optional = true }
+wry = { version = "0.58", optional = true }
+window-vibrancy = { version = "0.8", optional = true }
 
 # The Mac shows notifications through osascript, as the Swift app did.
 [target.'cfg(not(target_os = "macos"))'.dependencies]

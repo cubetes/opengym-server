@@ -4,6 +4,7 @@ pub mod cmd;
 pub mod flows;
 pub mod media;
 pub mod page;
+pub mod panel;
 pub mod paths;
 pub mod settings;
 pub mod status;

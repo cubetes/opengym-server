@@ -1,19 +1,25 @@
-// The tray icon: the server's state in a plain system menu, and the set-up, phone, update and
-// uninstall flows in the browser page. Quitting it leaves the server running.
+// The tray icon: a click opens the panel (a small web view: the server's state and its buttons); the
+// right-click menu says the same; the set-up, phone, update and uninstall flows run in the browser
+// page. Quitting it leaves the server running.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 use opengym_server::paths::Paths;
 use opengym_server::status::{self, State, Status};
 use opengym_server::steps::{Flow, FlowState, StepState};
 use opengym_server::tailscale::{self, PhoneStatus};
-use opengym_server::{autostart, cmd, flows, media, page, settings};
+use opengym_server::{autostart, cmd, flows, media, page, panel, settings};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tao::event::{Event, StartCause};
-use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tao::dpi::{LogicalPosition, LogicalSize};
+use tao::event::{Event, StartCause, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy, EventLoopWindowTarget};
+use tao::window::{Window, WindowBuilder};
 use tray_icon::menu::{IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const PANEL_HTML: &str = include_str!("../../assets/panel.html");
+const PANEL_W: f64 = 320.0;
 
 const RELEASES: &str = "https://github.com/cubetes/opengym-server/releases";
 const PHONE_HELP: &str = "https://github.com/cubetes/opengym-server#phone-access";
@@ -262,12 +268,132 @@ fn hand_over(p: &Paths) {
 struct Seen {
     status: Status,
     phone: PhoneStatus,
+    /// When the checks started failing (for "… at 12:31").
+    bad_since: Option<u64>,
 }
 
 enum Ev {
     Menu(MenuEvent),
+    Tray(TrayIconEvent),
+    /// A message from the panel page: an action id, "ready", "size:<px>" or "close".
+    Panel(String),
+    /// The panel's fade-out is over (or the page didn't answer): drop it.
+    PanelGone,
+    /// A start or restart the panel or menu asked for has returned.
+    Done,
     Seen(Box<Seen>),
     Quit,
+}
+
+/// A rectangle in logical px.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Rect {
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+}
+
+/// Where the panel goes: under an icon in the top half of its screen, else above it; right edges
+/// lined up, 6 px from the icon, at least 8 px inside the screen. Returns (x, y, opens upwards).
+fn panel_origin(icon: Rect, size: (f64, f64), m: Rect) -> (f64, f64, bool) {
+    let up = icon.y + icon.h / 2.0 > m.y + m.h / 2.0;
+    let x = icon.x + icon.w - size.0;
+    let y = if up { icon.y - 6.0 - size.1 } else { icon.y + icon.h + 6.0 };
+    let clamp = |v: f64, lo: f64, hi: f64| v.min(hi).max(lo);
+    (clamp(x, m.x + 8.0, m.x + m.w - 8.0 - size.0), clamp(y, m.y + 8.0, m.y + m.h - 8.0 - size.1), up)
+}
+
+/// The open panel: its window and web view exist only while it is shown.
+struct PanelWin {
+    window: Window,
+    view: wry::WebView,
+    icon: Rect,
+    monitor: Rect,
+    leaving: bool,
+}
+
+impl PanelWin {
+    fn place(&self, height: f64) {
+        let (x, y, _) = panel_origin(self.icon, (PANEL_W, height), self.monitor);
+        self.window.set_inner_size(LogicalSize::new(PANEL_W, height));
+        self.window.set_outer_position(LogicalPosition::new(x, y));
+    }
+}
+
+/// The screen holding the point `(x, y)` (physical px), and its area in logical px.
+fn monitor_at(target: &EventLoopWindowTarget<Ev>, x: f64, y: f64) -> Option<(Rect, f64)> {
+    let inside = |m: &tao::monitor::MonitorHandle| {
+        let (p, s) = (m.position(), m.size());
+        x >= p.x as f64 && y >= p.y as f64 && x < p.x as f64 + s.width as f64 && y < p.y as f64 + s.height as f64
+    };
+    let m = target.available_monitors().find(inside).or_else(|| target.primary_monitor())?;
+    let scale = m.scale_factor();
+    let (p, s) = (m.position().to_logical::<f64>(scale), m.size().to_logical::<f64>(scale));
+    Some((Rect { x: p.x, y: p.y, w: s.width, h: s.height }, scale))
+}
+
+fn open_panel(target: &EventLoopWindowTarget<Ev>, icon: Rect, monitor: Rect, proxy: EventLoopProxy<Ev>) -> Result<PanelWin, String> {
+    let height = 360.0;
+    let (x, y, up) = panel_origin(icon, (PANEL_W, height), monitor);
+    let b = WindowBuilder::new()
+        .with_title("openGym Server")
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_always_on_top(true)
+        .with_resizable(false)
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(PANEL_W, height))
+        .with_position(LogicalPosition::new(x, y));
+    #[cfg(target_os = "macos")]
+    let b = {
+        use tao::platform::macos::WindowBuilderExtMacOS;
+        b.with_has_shadow(true)
+    };
+    #[cfg(windows)]
+    let b = {
+        use tao::platform::windows::WindowBuilderExtWindows;
+        b.with_skip_taskbar(true).with_undecorated_shadow(true)
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let b = {
+        use tao::platform::unix::WindowBuilderExtUnix;
+        b.with_skip_taskbar(true)
+    };
+    let window = b.build(target).map_err(|e| e.to_string())?;
+    // The system's blur behind the panel; without it (Linux, older Windows) the panel is near-opaque anyway.
+    #[cfg(target_os = "macos")]
+    let _ = window_vibrancy::apply_vibrancy(&window, window_vibrancy::NSVisualEffectMaterial::Popover, Some(window_vibrancy::NSVisualEffectState::Active), Some(14.0));
+    #[cfg(windows)]
+    let _ = window_vibrancy::apply_acrylic(&window, Some((0, 0, 0, 0)));
+    let from = if up { "bottom" } else { "top" };
+    let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+    let builder = wry::WebViewBuilder::new()
+        .with_html(PANEL_HTML)
+        .with_transparent(true)
+        .with_initialization_script(format!("window.addEventListener('DOMContentLoaded', () => window.setup({{os: '{os}', from: '{from}'}}))"))
+        .with_ipc_handler(move |req| {
+            let _ = proxy.send_event(Ev::Panel(req.body().clone()));
+        });
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    let view = builder.build(&window);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let view = {
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        builder.build_gtk(window.default_vbox().ok_or("no window box")?)
+    };
+    let view = view.map_err(|e| e.to_string())?;
+    Ok(PanelWin { window, view, icon, monitor, leaving: false })
+}
+
+/// The panel's render call for what the tray last saw.
+fn panel_script(seen: Option<&Seen>, busy: Option<&str>) -> String {
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let phone = seen.map_or(PhoneStatus::NoTailscale, |s| s.phone.clone());
+    let p = panel::panel_state(seen.map(|s| &s.status), &phone, seen.and_then(|s| s.bad_since), &today, unix_now());
+    let extra = serde_json::json!({ "busy": busy });
+    format!("render({}, {extra})", serde_json::to_string(&p).expect("panel state is JSON"))
 }
 
 /// Every 30 s (or when poked): status, alerts, hand-over, phone; sent to the event loop.
@@ -291,7 +417,7 @@ fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>
             notify(&if ok { "openGym is running again.".to_string() } else { format!("{}.", state_text(status.state)) });
         }
         let phone = tailscale::phone(&q);
-        if proxy.send_event(Ev::Seen(Box::new(Seen { status, phone }))).is_err() {
+        if proxy.send_event(Ev::Seen(Box::new(Seen { status, phone, bad_since }))).is_err() {
             return;
         }
         if let Err(mpsc::RecvTimeoutError::Disconnected) = poke.recv_timeout(REFRESH) {
@@ -352,16 +478,24 @@ fn main() {
     MenuEvent::set_event_handler(Some(Arc::new(move |e| {
         let _ = to_loop.lock().unwrap().send_event(Ev::Menu(e));
     })));
+    let to_loop = std::sync::Mutex::new(proxy.clone());
+    TrayIconEvent::set_event_handler(Some(move |e| {
+        let _ = to_loop.lock().unwrap().send_event(Ev::Tray(e));
+    }));
 
     let item = |text: &str, enabled: bool| MenuItem::new(text, enabled, None);
     let (status_i, version_i, activity_i) = (item("Checking…", false), item("", false), item("", false));
     let (phone_i, update_i) = (item("Phone access…", true), item("", true));
     let (open_i, restart_i, log_i, uninstall_i, quit_i) =
         (item("Open openGym", true), item("Restart server", true), item("Show log", true), item("Uninstall…", true), item("Quit icon", true));
+    // Linux trays give no click, only the menu: its first item opens the panel.
+    let linux = cfg!(all(unix, not(target_os = "macos")));
+    let (panel_i, sep_top, sep) = (item("Open panel…", true), PredefinedMenuItem::separator(), PredefinedMenuItem::separator());
     let menu = Menu::new();
-    let items: [&dyn IsMenuItem; 10] =
-        [&status_i, &version_i, &activity_i, &phone_i, &PredefinedMenuItem::separator(), &open_i, &restart_i, &log_i, &uninstall_i, &quit_i];
+    let mut items: Vec<&dyn IsMenuItem> = if linux { vec![&panel_i, &sep_top] } else { vec![] };
+    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
     menu.append_items(&items).expect("menu");
+    let update_at = if linux { 6 } else { 4 };
 
     let logo = load_logo(&q.server().join("dist").join("icon-180.png"));
     let icon = move |state| {
@@ -372,15 +506,22 @@ fn main() {
     let (poke, poked) = mpsc::channel::<()>();
     let mut poked = Some(poked);
     let mut tray: Option<TrayIcon> = None;
-    let (mut phone, mut shown_state, mut update_shown) = (PhoneStatus::NoTailscale, None, false);
+    let (mut shown_state, mut update_shown) = (None, false);
     let mut current: Option<(Flow, String)> = None;
+    let mut last: Option<Box<Seen>> = None;
+    let mut panel_win: Option<PanelWin> = None;
+    // When the panel last closed: the click on the icon that took its focus away must not reopen it.
+    let mut closed_at: Option<Instant> = None;
+    let mut busy: Option<&'static str> = None;
+    let mut panel_failed = false;
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
+        let mut action: Option<String> = None;
         match event {
             // macOS: the icon may only be made once the loop runs.
             Event::NewEvents(StartCause::Init) => {
-                let b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_tooltip("openGym Server");
+                let b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_menu_on_left_click(false).with_tooltip("openGym Server");
                 #[cfg(target_os = "macos")]
                 let t = b.with_icon_templated(icon(None)).build();
                 #[cfg(not(target_os = "macos"))]
@@ -418,7 +559,7 @@ fn main() {
                     (Some(u), _) => {
                         update_i.set_text(u);
                         if !update_shown {
-                            update_shown = menu.insert(&update_i, 4).is_ok();
+                            update_shown = menu.insert(&update_i, update_at).is_ok();
                         }
                     }
                     (None, true) => update_shown = menu.remove(&update_i).is_err(),
@@ -432,53 +573,144 @@ fn main() {
                     let _ = tray.set_icon(Some(icon(shown_state)));
                     let _ = tray.set_tooltip(Some(format!("openGym Server: {}", state_text(seen.status.state))));
                 }
-                phone = seen.phone;
-            }
-            Event::UserEvent(Ev::Menu(e)) => {
-                let id = &e.id;
-                if id == open_i.id() {
-                    open(&settings::address(&fs::read_to_string(q.env_file()).unwrap_or_default()));
-                } else if id == phone_i.id() {
-                    match &phone {
-                        PhoneStatus::Ready => {
-                            show_flow(&mut current, flows::phone(&q, false), Some(q.env_file()));
-                        }
-                        PhoneStatus::On(address) => open(address),
-                        _ => open(PHONE_HELP),
-                    }
-                } else if id == update_i.id() {
-                    open(RELEASES);
-                } else if id == restart_i.id() {
-                    let (q, poke) = (q.clone(), poke.clone());
-                    std::thread::spawn(move || {
-                        if let Err(e) = autostart::restart(&q) {
-                            notify(&e);
-                        }
-                        let _ = poke.send(());
-                    });
-                } else if id == log_i.id() {
-                    let log = q.logs.join("api.log");
-                    open(&if log.exists() { log } else { q.logs.clone() }.to_string_lossy());
-                } else if id == uninstall_i.id() {
-                    if let Some(f) = show_flow(&mut current, flows::uninstall(&q), None) {
-                        let proxy = proxy.clone();
-                        std::thread::spawn(move || {
-                            while !f.state().finished {
-                                std::thread::sleep(Duration::from_millis(500));
-                            }
-                            // Long enough for the page to show the end; short enough to be gone
-                            // before Windows deletes the app folder.
-                            std::thread::sleep(Duration::from_secs(1));
-                            let _ = proxy.send_event(Ev::Quit);
-                        });
-                    }
-                } else if id == quit_i.id() {
-                    *control_flow = ControlFlow::Exit;
+                last = Some(seen);
+                if let Some(w) = &panel_win {
+                    let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy));
                 }
+            }
+            Event::UserEvent(Ev::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. })) => match panel_win.as_mut() {
+                Some(w) => leave(w, &proxy),
+                None if closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) => {}
+                None => panel_win = show_panel(target, Some(rect), &proxy, &mut panel_failed),
+            },
+            Event::UserEvent(Ev::Panel(m)) => match m.as_str() {
+                "ready" => {
+                    if let Some(w) = &panel_win {
+                        let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy));
+                        w.window.set_visible(true);
+                        w.window.set_focus();
+                    }
+                }
+                "close" => {
+                    if panel_win.take().is_some() {
+                        closed_at = Some(Instant::now());
+                    }
+                }
+                s if s.starts_with("size:") => {
+                    if let (Some(w), Ok(h)) = (&panel_win, s["size:".len()..].parse::<f64>()) {
+                        w.place(h);
+                    }
+                }
+                _ => action = Some(m.clone()),
+            },
+            Event::UserEvent(Ev::PanelGone) => {
+                if panel_win.as_ref().is_some_and(|w| w.leaving) {
+                    panel_win = None;
+                    closed_at = Some(Instant::now());
+                }
+            }
+            Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } => {
+                if let Some(w) = panel_win.as_mut().filter(|w| w.window.id() == window_id) {
+                    leave(w, &proxy);
+                }
+            }
+            Event::UserEvent(Ev::Done) => busy = None,
+            Event::UserEvent(Ev::Menu(e)) => {
+                let named = [(&panel_i, "panel"), (&open_i, "open"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
+                action = named.iter().find(|(i, _)| i.id() == &e.id).map(|(_, a)| a.to_string());
             }
             Event::UserEvent(Ev::Quit) => *control_flow = ControlFlow::Exit,
             _ => {}
         }
+        // The menu's items and the panel's buttons: the same actions.
+        let Some(a) = action else { return };
+        match a.as_str() {
+            "panel" if panel_win.is_none() => panel_win = show_panel(target, None, &proxy, &mut panel_failed),
+            "open" => open(&settings::address(&fs::read_to_string(q.env_file()).unwrap_or_default())),
+            "phone" => match last.as_ref().map(|s| &s.phone) {
+                Some(PhoneStatus::Ready) => {
+                    show_flow(&mut current, flows::phone(&q, false), Some(q.env_file()));
+                }
+                Some(PhoneStatus::On(address)) => open(address),
+                _ => open(PHONE_HELP),
+            },
+            "update" => open(RELEASES),
+            "restart" | "start" => {
+                let start = a == "start";
+                busy = Some(if start { "Starting…" } else { "Restarting…" });
+                if let Some(w) = &panel_win {
+                    let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy));
+                }
+                let (q, poke, proxy) = (q.clone(), poke.clone(), proxy.clone());
+                std::thread::spawn(move || {
+                    if let Err(e) = if start { autostart::start(&q) } else { autostart::restart(&q) } {
+                        notify(&e);
+                    }
+                    let _ = proxy.send_event(Ev::Done);
+                    let _ = poke.send(());
+                });
+            }
+            "log" => {
+                let log = q.logs.join("api.log");
+                open(&if log.exists() { log } else { q.logs.clone() }.to_string_lossy());
+            }
+            "uninstall" => {
+                if let Some(w) = panel_win.as_mut() {
+                    leave(w, &proxy);
+                }
+                if let Some(f) = show_flow(&mut current, flows::uninstall(&q), None) {
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        while !f.state().finished {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        // Long enough for the page to show the end; short enough to be gone
+                        // before Windows deletes the app folder.
+                        std::thread::sleep(Duration::from_secs(1));
+                        let _ = proxy.send_event(Ev::Quit);
+                    });
+                }
+            }
+            "quit" => *control_flow = ControlFlow::Exit,
+            _ => {}
+        }
+    });
+}
+
+/// Opens the panel at the icon (`None`: Linux, no icon position: the screen's top-right corner).
+/// A web view that can't start says so once; the menu keeps working.
+fn show_panel(target: &EventLoopWindowTarget<Ev>, rect: Option<tray_icon::Rect>, proxy: &EventLoopProxy<Ev>, failed: &mut bool) -> Option<PanelWin> {
+    let (px, py) = rect.map_or((0.0, 0.0), |r| (r.position.x, r.position.y));
+    let (monitor, scale) = monitor_at(target, px, py)?;
+    let icon = rect.map_or(Rect { x: monitor.x + monitor.w - 8.0, y: monitor.y + 30.0, w: 0.0, h: 0.0 }, |r| Rect {
+        x: r.position.x / scale,
+        y: r.position.y / scale,
+        w: r.size.width as f64 / scale,
+        h: r.size.height as f64 / scale,
+    });
+    match open_panel(target, icon, monitor, proxy.clone()) {
+        Ok(w) => Some(w),
+        Err(e) => {
+            if !*failed {
+                *failed = true;
+                notify(&format!("Couldn't show the panel: {e}. The icon's menu still works."));
+            }
+            None
+        }
+    }
+}
+
+/// Fades the panel out; the page says "close" when done, and PanelGone is the backstop.
+fn leave(w: &mut PanelWin, proxy: &EventLoopProxy<Ev>) {
+    if w.leaving {
+        return;
+    }
+    w.leaving = true;
+    let _ = w.view.evaluate_script("leave()");
+    let proxy = proxy.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = proxy.send_event(Ev::PanelGone);
     });
 }
 
@@ -496,6 +728,7 @@ mod tests {
             phone: None,
             update: None,
             flow_problem: None,
+            problem: None,
         }
     }
 
@@ -604,5 +837,34 @@ mod tests {
         assert_eq!(handover(Some("1"), Some("2"), None, 10), (Some(10), false));
         assert_eq!(handover(Some("1"), Some("2"), Some(10), 20), (Some(10), false));
         assert_eq!(handover(Some("1"), Some("2"), Some(10), 35), (Some(10), true));
+    }
+
+    fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {
+        Rect { x, y, w, h }
+    }
+
+    #[test]
+    fn panel_origin_below_top_icon() {
+        // macOS menu bar: under the icon, right edges lined up, 6 px gap.
+        assert_eq!(panel_origin(r(1300.0, 0.0, 30.0, 24.0), (320.0, 400.0), r(0.0, 0.0, 1512.0, 982.0)), (1010.0, 30.0, false));
+    }
+
+    #[test]
+    fn panel_origin_above_bottom_icon() {
+        // Windows taskbar at the bottom: above the icon.
+        assert_eq!(panel_origin(r(1700.0, 1040.0, 24.0, 40.0), (320.0, 400.0), r(0.0, 0.0, 1920.0, 1080.0)), (1404.0, 634.0, true));
+    }
+
+    #[test]
+    fn panel_origin_clamped_at_right_edge() {
+        assert_eq!(panel_origin(r(1500.0, 0.0, 24.0, 24.0), (320.0, 400.0), r(0.0, 0.0, 1512.0, 982.0)), (1184.0, 30.0, false));
+    }
+
+    #[test]
+    fn panel_origin_on_second_monitor() {
+        // An icon at the left of a second screen: the panel stays on that screen.
+        assert_eq!(panel_origin(r(1925.0, 2.0, 24.0, 24.0), (320.0, 400.0), r(1920.0, 0.0, 1920.0, 1080.0)), (1928.0, 32.0, false));
+        // A screen above the main one (negative y).
+        assert_eq!(panel_origin(r(600.0, -1080.0, 24.0, 24.0), (320.0, 400.0), r(0.0, -1080.0, 1920.0, 1080.0)), (304.0, -1050.0, false));
     }
 }

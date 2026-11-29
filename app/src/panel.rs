@@ -1,0 +1,187 @@
+// What the tray panel shows, from the status: the band, the facts and the buttons (the page draws it).
+use crate::status::{self, State, Status};
+use crate::tailscale::PhoneStatus;
+use serde::Serialize;
+
+#[derive(Serialize, Debug, PartialEq, Clone)]
+pub struct Button {
+    /// The action the page sends back: open, restart, start, log, phone, update, quit, uninstall.
+    pub id: &'static str,
+    pub label: String,
+}
+
+#[derive(Serialize, Debug, PartialEq, Clone)]
+pub struct Row {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub value: String,
+    pub action: Option<Button>,
+}
+
+#[derive(Serialize, Debug, PartialEq, Clone)]
+pub struct PanelState {
+    /// checking, ok, warn or down.
+    pub kind: &'static str,
+    pub title: String,
+    pub sub: String,
+    pub rows: Vec<Row>,
+    pub main: Button,
+    pub second: Vec<Button>,
+}
+
+fn button(id: &'static str, label: &str) -> Button {
+    Button { id, label: label.into() }
+}
+
+/// Local "HH:MM" of a unix time.
+pub fn clock(t: u64) -> String {
+    use chrono::TimeZone;
+    chrono::Local.timestamp_opt(t as i64, 0).single().map_or_else(String::new, |d| d.format("%H:%M").to_string())
+}
+
+/// `bad_since`: when the checks started failing (the tray keeps it), for "… at 12:31".
+pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u64>, today: &str, now: u64) -> PanelState {
+    let (open, log) = (button("open", "Open openGym"), button("log", "Show log"));
+    let Some(s) = s else {
+        return PanelState { kind: "checking", title: "Checking…".into(), sub: String::new(), rows: vec![], main: open, second: vec![log] };
+    };
+    let row = |key, label, value: String, action| Row { key, label, value, action };
+    let phone_row = match (s.state, phone) {
+        (State::Down, _) => ("Unreachable while offline".into(), None),
+        (_, PhoneStatus::On(a)) => (a.trim_start_matches("https://").split(['.', '/', ':']).next().unwrap_or_default().to_string(), None),
+        (_, PhoneStatus::Ready) => ("Off".into(), Some(button("phone", "Turn on…"))),
+        (_, PhoneStatus::NoTailscale) => ("Needs Tailscale".into(), Some(button("phone", "How…"))),
+        (_, PhoneStatus::NotReady(m)) => (m.clone(), Some(button("phone", "How…"))),
+    };
+    let mut rows = vec![
+        row("sync", "Last sync", s.last_sync.map_or("None yet".into(), |t| status::ago(t, now)), None),
+        row("backup", "Last backup", s.last_backup.as_deref().map_or("None yet".into(), |d| if d == today { "Today".into() } else { d.to_string() }), None),
+        row("phone", "Phone", phone_row.0, phone_row.1),
+    ];
+    if let Some(u) = &s.update {
+        rows.push(row("update", "Update", u.clone(), Some(button("update", "Update…"))));
+    }
+    rows.push(row("version", "Version", format!("{} · unofficial", s.version), None));
+    let at = |text: &str| bad_since.map_or(text.to_string(), |t| format!("{text} at {}", clock(t)));
+    let (kind, title, sub, main, second) = match s.state {
+        State::Up => ("ok", "Online", "Everything is running".to_string(), open, vec![log, button("restart", "Restart…")]),
+        State::Partial => ("warn", "Partly running", at(s.problem.as_deref().unwrap_or("Part of it stopped answering")), button("restart", "Restart the server…"), vec![open, log]),
+        State::Down => (
+            "down",
+            "Offline",
+            bad_since.map_or("It retries by itself".into(), |t| format!("Stopped at {} · it retries by itself", clock(t))),
+            button("start", "Start server"),
+            vec![log, open],
+        ),
+    };
+    PanelState { kind, title: title.into(), sub, rows, main, second }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::status::{State, Status};
+    use crate::tailscale::PhoneStatus;
+
+    const NOW: u64 = 1_790_000_000;
+
+    fn status(state: State) -> Status {
+        Status {
+            state,
+            version: "1.4.5".into(),
+            build: Some("1.4.5-2".into()),
+            last_sync: Some(NOW - 300),
+            last_backup: Some("2026-11-29".into()),
+            phone: Some("https://m.ts.net".into()),
+            update: None,
+            flow_problem: None,
+            problem: None,
+        }
+    }
+
+    fn b(id: &'static str, label: &str) -> Button {
+        Button { id, label: label.into() }
+    }
+
+    fn row<'a>(p: &'a PanelState, key: &str) -> &'a Row {
+        p.rows.iter().find(|r| r.key == key).unwrap_or_else(|| panic!("no {key} row in {:?}", p.rows))
+    }
+
+    #[test]
+    fn online_state() {
+        // The phone row shows the machine's name; the whole address is too long for the panel.
+        let p = panel_state(Some(&status(State::Up)), &PhoneStatus::On("https://my-mac.tail1234.ts.net/".into()), None, "2026-11-29", NOW);
+        assert_eq!((p.kind, p.title.as_str(), p.sub.as_str()), ("ok", "Online", "Everything is running"));
+        let rows: Vec<(&str, &str)> = p.rows.iter().map(|r| (r.key, r.value.as_str())).collect();
+        assert_eq!(rows, [("sync", "5 minutes ago"), ("backup", "Today"), ("phone", "my-mac"), ("version", "1.4.5 · unofficial")]);
+        assert_eq!(row(&p, "sync").label, "Last sync");
+        assert_eq!(row(&p, "backup").label, "Last backup");
+        assert_eq!(p.main, b("open", "Open openGym"));
+        assert_eq!(p.second, [b("log", "Show log"), b("restart", "Restart…")]);
+    }
+
+    #[test]
+    fn partly_state_says_what_and_when() {
+        let mut s = status(State::Partial);
+        s.problem = Some("The web page stopped answering".into());
+        let t = NOW - 120;
+        let p = panel_state(Some(&s), &PhoneStatus::On("https://m.ts.net".into()), Some(t), "2026-11-29", NOW);
+        assert_eq!((p.kind, p.title.as_str()), ("warn", "Partly running"));
+        assert_eq!(p.sub, format!("The web page stopped answering at {}", clock(t)));
+        assert_eq!(p.main, b("restart", "Restart the server…"));
+        assert_eq!(p.second, [b("open", "Open openGym"), b("log", "Show log")]);
+        let p = panel_state(Some(&s), &PhoneStatus::Ready, None, "2026-11-29", NOW);
+        assert_eq!(p.sub, "The web page stopped answering");
+    }
+
+    #[test]
+    fn offline_state() {
+        let t = NOW - 600;
+        let p = panel_state(Some(&status(State::Down)), &PhoneStatus::On("https://m.ts.net".into()), Some(t), "2026-11-29", NOW);
+        assert_eq!((p.kind, p.title.as_str()), ("down", "Offline"));
+        assert_eq!(p.sub, format!("Stopped at {} · it retries by itself", clock(t)));
+        assert_eq!(row(&p, "phone").value, "Unreachable while offline");
+        assert_eq!(row(&p, "phone").action, None);
+        assert_eq!(p.main, b("start", "Start server"));
+        assert_eq!(p.second, [b("log", "Show log"), b("open", "Open openGym")]);
+        let p = panel_state(Some(&status(State::Down)), &PhoneStatus::Ready, None, "2026-11-29", NOW);
+        assert_eq!(p.sub, "It retries by itself");
+    }
+
+    #[test]
+    fn rows_with_actions() {
+        let mut s = status(State::Up);
+        s.update = Some("1.4.6".into());
+        s.last_sync = None;
+        s.last_backup = Some("2026-11-20".into());
+        let p = panel_state(Some(&s), &PhoneStatus::Ready, None, "2026-11-29", NOW);
+        assert_eq!((row(&p, "phone").value.as_str(), &row(&p, "phone").action), ("Off", &Some(b("phone", "Turn on…"))));
+        assert_eq!((row(&p, "update").value.as_str(), &row(&p, "update").action), ("1.4.6", &Some(b("update", "Update…"))));
+        let keys: Vec<&str> = p.rows.iter().map(|r| r.key).collect();
+        assert_eq!(keys, ["sync", "backup", "phone", "update", "version"]);
+        assert_eq!(row(&p, "sync").value, "None yet");
+        assert_eq!(row(&p, "backup").value, "2026-11-20");
+        s.last_backup = None;
+        let p = panel_state(Some(&s), &PhoneStatus::NoTailscale, None, "2026-11-29", NOW);
+        assert_eq!(row(&p, "backup").value, "None yet");
+        assert_eq!((row(&p, "phone").value.as_str(), &row(&p, "phone").action), ("Needs Tailscale", &Some(b("phone", "How…"))));
+        let p = panel_state(Some(&s), &PhoneStatus::NotReady("Sign in to Tailscale".into()), None, "2026-11-29", NOW);
+        assert_eq!((row(&p, "phone").value.as_str(), &row(&p, "phone").action), ("Sign in to Tailscale", &Some(b("phone", "How…"))));
+    }
+
+    #[test]
+    fn checking_before_first_look() {
+        let p = panel_state(None, &PhoneStatus::NoTailscale, None, "2026-11-29", NOW);
+        assert_eq!((p.kind, p.title.as_str(), p.rows.len()), ("checking", "Checking…", 0));
+        assert_eq!(p.main, b("open", "Open openGym"));
+    }
+
+    #[test]
+    fn serialises_for_the_page() {
+        let p = panel_state(Some(&status(State::Up)), &PhoneStatus::Ready, None, "2026-11-29", NOW);
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["main"]["id"], "open");
+        assert_eq!(v["rows"][2]["action"]["label"], "Turn on…");
+        assert_eq!(v["rows"][0]["action"], serde_json::Value::Null);
+    }
+}

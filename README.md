@@ -8,6 +8,14 @@ This is not part of openGym and not made by its authors.
 
 Work in progress: no release yet.
 
+Click the icon for its panel: whether openGym is up, the last sync and backup, phone access, and
+buttons to open, restart or start it. Right-click for the same as a menu. On Linux the icon only has
+the menu; its first item opens the panel.
+
+The panel uses the system's web view: built into macOS and Windows 10/11 (WebView2); on Linux it
+needs WebKitGTK (`libwebkit2gtk-4.1-0` on Debian and Ubuntu). A computer without a screen doesn't
+need it.
+
 ## Command line
 
 ```

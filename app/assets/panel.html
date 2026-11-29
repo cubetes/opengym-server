@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="en" data-kind="checking">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openGym Server</title>
+<!-- The tray panel. The tray calls setup({os, from}) then render(state, extra); buttons answer through
+     window.ipc.postMessage(id). Every move tells the user something; nothing moves just because it opened. -->
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: rgba(250, 250, 252, .94); --check: #fafafc; --edge: rgba(0, 0, 0, .10);
+  --fg: #1d1d1f; --fg2: #55555c; --line: rgba(0, 0, 0, .08);
+  --btn: rgba(0, 0, 0, .06); --btn-hover: rgba(0, 0, 0, .10); --main-edge: rgba(0, 0, 0, .14);
+  --focus: #3f6212; --lime: #a3e635; --on-lime: #0c0e12;
+  --band-checking: #f0f0f3; --ink-checking: #55555c;
+  --band-ok: #eef7dc; --ink-ok: #3f6212;
+  --band-warn: #fff1de; --ink-warn: #9a4a00;
+  --band-down: #fde7e4; --ink-down: #b3261e;
+  --spring: cubic-bezier(.2, 1.3, .4, 1);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: rgba(28, 28, 31, .94); --check: #1c1c1f; --edge: rgba(255, 255, 255, .11);
+    --fg: #f5f5f7; --fg2: #b0b0b7; --line: rgba(255, 255, 255, .08);
+    --btn: rgba(255, 255, 255, .10); --btn-hover: rgba(255, 255, 255, .15); --main-edge: transparent;
+    --focus: #a3e635;
+    --band-checking: rgba(255, 255, 255, .06); --ink-checking: #b0b0b7;
+    --band-ok: rgba(163, 230, 53, .13); --ink-ok: #a3e635;
+    --band-warn: rgba(255, 159, 10, .14); --ink-warn: #ffb366;
+    --band-down: rgba(255, 69, 58, .14); --ink-down: #ff8f85;
+  }
+}
+[data-kind=checking] { --band: var(--band-checking); --ink: var(--ink-checking); --pie: 0; }
+[data-kind=ok] { --band: var(--band-ok); --ink: var(--ink-ok); --pie: 47.2; }
+[data-kind=warn] { --band: var(--band-warn); --ink: var(--ink-warn); --pie: 23.6; }
+[data-kind=down] { --band: var(--band-down); --ink: var(--ink-down); --pie: 0; }
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: transparent; }
+body {
+  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Cantarell, Ubuntu, system-ui, sans-serif;
+  color: var(--fg); -webkit-font-smoothing: antialiased; user-select: none; -webkit-user-select: none; cursor: default;
+}
+.num { font-variant-numeric: tabular-nums; }
+
+.panel {
+  position: relative; width: 320px; padding: 8px; display: flex; flex-direction: column; gap: 10px;
+  background: var(--surface); border: .5px solid var(--edge); border-radius: 14px; overflow: hidden;
+  opacity: 0;
+}
+html.windows .panel { border-radius: 8px; }
+/* Open: grows out of the icon's corner, so it reads as coming from the icon. */
+html.shown .panel { opacity: 1; animation: grow 240ms var(--spring); transform-origin: top right; }
+html.from-bottom.shown .panel { transform-origin: bottom right; }
+@keyframes grow { from { opacity: 0; transform: scale(.94); } to { opacity: 1; transform: none; } }
+/* Close: a short fade, so it doesn't vanish mid-glance. */
+html.leaving .panel { opacity: 0; transition: opacity 120ms ease-out; }
+
+/* Status band. */
+.band { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background: var(--band); }
+.band-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.title { font-size: 18px; font-weight: 700; letter-spacing: -.015em; color: var(--ink); }
+.sub { font-size: 12px; color: var(--fg2); text-wrap: pretty; }
+.mark { flex-shrink: 0; width: 34px; height: 34px; overflow: visible; color: var(--ink); }
+.mark .ring { fill: none; stroke: currentColor; stroke-width: 2.5; }
+/* The fill is a wide stroke: full disc (online), half (partly), none (offline), so the shape tells the state too. */
+.mark .pie { fill: none; stroke: currentColor; stroke-width: 15; stroke-dasharray: var(--pie) 48; transform: rotate(-90deg); transform-origin: 17px 17px; }
+.mark .check { fill: none; stroke: var(--check); stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; stroke-dasharray: 20; stroke-dashoffset: 20; }
+[data-kind=ok] .mark .check { stroke-dashoffset: 0; }
+.mark .cross { fill: none; stroke: currentColor; stroke-width: 2.6; stroke-linecap: round; opacity: 0; }
+[data-kind=down] .mark .cross { opacity: 1; }
+.mark .ripple { fill: none; stroke: var(--lime); stroke-width: 2; opacity: 0; transform-origin: 17px 17px; }
+.mark .spin { fill: none; stroke: currentColor; stroke-width: 2.5; stroke-linecap: round; stroke-dasharray: 22 72; opacity: 0; transform-origin: 17px 17px; }
+/* Restarting: an arc orbits the mark until the next check says how it went. */
+html.restarting .mark .spin { opacity: 1; animation: spin 700ms linear infinite; }
+html.restarting .mark .ring { opacity: .3; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* Only after the first draw: changes animate, the opening state doesn't. */
+html.live .band { transition: background-color 300ms ease; }
+html.live .title, html.live .mark { transition: color 300ms ease; }
+html.live .mark .pie { transition: stroke-dasharray 300ms ease; }
+html.live .mark .cross { transition: opacity 200ms ease; }
+/* Back online: the check draws itself and one lime ripple rings out. */
+html.live.recovered .mark .check { transition: stroke-dashoffset 300ms ease 0s; }
+.mark .ripple.go { animation: ripple 400ms ease-out; }
+@keyframes ripple { from { opacity: .9; transform: scale(1); } to { opacity: 0; transform: scale(1.9); } }
+/* A new title or main action slides in, so the eye catches that it changed. */
+.swap { animation: swap 220ms ease-out; }
+@keyframes swap { from { opacity: 0; transform: translateY(5px); } to { opacity: 1; transform: none; } }
+/* A fresh sync glows lime for a moment on its row. */
+.facts .glow { animation: glow 400ms ease-out; }
+@keyframes glow { from { background: rgba(163, 230, 53, .35); } to { background: transparent; } }
+
+/* Facts. */
+.facts { margin: 0; padding: 0 4px; display: flex; flex-direction: column; }
+.fact { display: flex; align-items: center; gap: 10px; min-height: 32px; border-radius: 6px; }
+.fact + .fact { border-top: .5px solid var(--line); }
+.fact svg { flex-shrink: 0; width: 15px; height: 15px; color: var(--fg2); }
+.fact dt { flex-grow: 1; color: var(--fg2); }
+.fact dd { margin: 0; font-weight: 500; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 170px; }
+
+/* Buttons. */
+button { font: inherit; color: var(--fg); border: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+button svg { flex-shrink: 0; }
+/* Focus shows as the gliding ring below, once the keyboard is used; opening with a click shows none. */
+button:focus-visible { outline: none; }
+.actions { display: flex; flex-direction: column; gap: 8px; padding: 0 4px; }
+.main { height: 36px; border-radius: 9px; background: var(--lime); color: var(--on-lime); border: 1px solid var(--main-edge); font-size: 14px; font-weight: 700; }
+.row2 { display: flex; gap: 8px; }
+.second { flex: 1 1 0; height: 30px; border-radius: 8px; background: var(--btn); font-size: 12px; font-weight: 600; }
+.small { height: 24px; padding: 0 8px; border-radius: 6px; background: var(--btn); font-size: 12px; font-weight: 600; flex-shrink: 0; }
+.foot { display: flex; justify-content: space-between; padding: 2px 4px 0; border-top: .5px solid var(--line); }
+.quiet { height: 28px; padding: 0 6px; background: transparent; color: var(--fg2); font-size: 12px; border-radius: 6px; }
+/* Pressable: lifts under the pointer, squashes when pressed. */
+.main, .second, .small { transition: transform 120ms ease, background-color 120ms ease, filter 120ms ease; }
+.second:hover, .small:hover { background: var(--btn-hover); transform: translateY(-1px); }
+.main:hover { filter: brightness(1.04); transform: translateY(-1px); }
+.quiet:hover { color: var(--fg); }
+.main:active, .second:active, .small:active { transform: scale(.97); transition-duration: 80ms; }
+.confirm { display: none; flex-direction: column; gap: 8px; }
+.confirm p { margin: 0; font-size: 12px; color: var(--fg2); text-align: center; }
+html.confirming .confirm { display: flex; animation: swap 160ms ease-out; }
+html.confirming .choose { display: none; }
+.choose { display: flex; flex-direction: column; gap: 8px; }
+/* Keyboard focus: one ring that glides to the next button, so you can follow where you are. */
+.focus-ring { position: absolute; left: 0; top: 0; pointer-events: none; border: 2px solid var(--focus); border-radius: 11px; opacity: 0; }
+html.kbd .focus-ring { opacity: 1; }
+html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, height 160ms ease; }
+
+@media (prefers-reduced-motion: reduce) {
+  html.shown .panel { animation: fade 120ms ease-out; }
+  @keyframes fade { from { opacity: 0; } }
+  html.live .band, html.live .title, html.live .mark, html.live .mark .pie, html.live .mark .cross,
+  html.live.recovered .mark .check { transition-duration: 120ms; }
+  .swap, .facts .glow, html.confirming .confirm { animation: fade 120ms ease-out; }
+  .mark .ripple.go, html.restarting .mark .spin { animation: none; }
+  .main, .second, .small, html.kbd.live .focus-ring { transition: none; }
+  .main:hover, .second:hover, .small:hover, .main:active, .second:active, .small:active { transform: none; }
+}
+</style>
+</head>
+<body>
+<main class="panel" id="panel" aria-label="openGym Server">
+  <div class="band" role="status" aria-live="polite">
+    <svg class="mark" viewBox="0 0 34 34" aria-hidden="true">
+      <circle class="ripple" id="ripple" cx="17" cy="17" r="15"></circle>
+      <circle class="pie" cx="17" cy="17" r="7.5"></circle>
+      <circle class="ring" cx="17" cy="17" r="15"></circle>
+      <circle class="spin" cx="17" cy="17" r="15"></circle>
+      <path class="check" d="M10.5 17.5l4.5 4.5 8.5-9"></path>
+      <path class="cross" d="M12.5 12.5l9 9M21.5 12.5l-9 9"></path>
+    </svg>
+    <div class="band-text">
+      <div class="title" id="title">Checking…</div>
+      <div class="sub" id="sub"></div>
+    </div>
+  </div>
+  <dl class="facts" id="facts"></dl>
+  <div class="actions">
+    <div class="choose">
+      <button type="button" class="main" id="main"></button>
+      <div class="row2" id="second"></div>
+    </div>
+    <div class="confirm" id="confirm">
+      <p>Restart now? openGym is unreachable for a few seconds.</p>
+      <div class="row2">
+        <button type="button" class="second" id="cancel">Cancel</button>
+        <button type="button" class="main" id="restart-now" style="flex: 1 1 0">Restart</button>
+      </div>
+    </div>
+  </div>
+  <div class="foot">
+    <button type="button" class="quiet" data-action="quit">Quit icon</button>
+    <button type="button" class="quiet" data-action="uninstall">Uninstall…</button>
+  </div>
+  <div class="focus-ring" id="focus-ring" aria-hidden="true"></div>
+</main>
+<script>
+'use strict'
+const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall']
+const ICON = {
+  sync: 'M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4',
+  backup: 'M3 5h18v4H3zM5 9v10h14V9M10 13h4',
+  phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
+  update: 'M12 4v11M7 10l5 5 5-5M5 20h14',
+  version: 'M3 12V4h8l10 10-8 8zM7.5 7.5h.01',
+  open: 'M7 17L17 7M9 7h8v8',
+  start: 'M8 5l11 7-11 7z',
+  restart: 'M4 12a8 8 0 1 0 2.3-5.7L4 8.5M4 4v4.5h4.5',
+  log: 'M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7',
+}
+const $ = (id) => document.getElementById(id)
+const root = document.documentElement
+const send = (m) => { try { window.ipc.postMessage(m) } catch (_) { /* preview in a browser */ } }
+let prev = null
+
+function svg(path, size) {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  s.setAttribute('viewBox', '0 0 24 24'); s.setAttribute('width', size); s.setAttribute('height', size)
+  s.setAttribute('fill', 'none'); s.setAttribute('stroke', 'currentColor'); s.setAttribute('stroke-width', '2.2')
+  s.setAttribute('stroke-linecap', 'round'); s.setAttribute('stroke-linejoin', 'round'); s.setAttribute('aria-hidden', 'true')
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path'); p.setAttribute('d', path || '')
+  s.append(p)
+  return s
+}
+
+// Restarts a CSS animation on `el` (for a change seen again).
+function replay(el, cls) { el.classList.remove(cls); void el.getBoundingClientRect(); el.classList.add(cls) }
+
+function fill(button, b, size) {
+  button.dataset.action = b.id
+  button.replaceChildren(svg(ICON[b.id], size), document.createTextNode(b.label))
+}
+
+function press(id) {
+  if (!HANDLED.includes(id)) return
+  if (id === 'restart') return askRestart()
+  send(id)
+}
+
+function askRestart() {
+  root.classList.add('confirming')
+  $('restart-now').focus()
+  size()
+}
+function cancelRestart() {
+  root.classList.remove('confirming')
+  $('main').focus()
+  size()
+}
+
+function size() { requestAnimationFrame(() => send('size:' + Math.ceil($('panel').getBoundingClientRect().height))) }
+
+// The tray says which system and on which side of the icon the panel sits (it grows from there).
+window.setup = function (o) {
+  root.classList.toggle('windows', o.os === 'windows')
+  root.classList.toggle('from-bottom', o.from === 'bottom')
+}
+
+// Draws `s` (PanelState from the tray). Only what changed since the last draw animates.
+window.render = function (s, extra) {
+  extra = extra || {}
+  const kindChanged = prev && prev.kind !== s.kind
+  if (kindChanged && s.kind === 'ok' && (prev.kind === 'warn' || prev.kind === 'down')) {
+    root.classList.add('recovered')
+    replay($('ripple'), 'go')
+  } else if (kindChanged) {
+    root.classList.remove('recovered')
+  }
+  root.dataset.kind = s.kind
+  root.classList.toggle('restarting', !!extra.busy)
+  if (prev && prev.title !== s.title) replay($('title'), 'swap')
+  $('title').textContent = s.title
+  // While a start or restart runs: what it's doing, and the arc orbits the mark.
+  $('sub').textContent = extra.busy || s.sub
+
+  const facts = $('facts')
+  const old = new Map([...facts.children].map((el) => [el.dataset.key, el]))
+  const rows = s.rows.map((r) => {
+    let el = old.get(r.key)
+    if (!el) {
+      el = document.createElement('div'); el.className = 'fact'; el.dataset.key = r.key
+      const dt = document.createElement('dt'); const dd = document.createElement('dd'); dd.className = 'num'
+      el.append(svg(ICON[r.key], 15), dt, dd)
+    }
+    el.querySelector('dt').textContent = r.label
+    const dd = el.querySelector('dd')
+    const before = dd.textContent
+    dd.textContent = r.value
+    dd.title = r.value
+    if (prev && r.key === 'sync' && before !== r.value && r.value === 'just now') replay(el, 'glow')
+    const had = el.querySelector('.small')
+    if (r.action) {
+      const b = had || document.createElement('button')
+      b.type = 'button'; b.className = 'small'; b.dataset.action = r.action.id; b.textContent = r.action.label
+      if (!had) el.append(b)
+    } else if (had) had.remove()
+    return el
+  })
+  facts.replaceChildren(...rows)
+
+  const main = $('main')
+  if (prev && prev.main.label !== s.main.label) replay(main, 'swap')
+  fill(main, s.main, 15)
+  const second = $('second')
+  second.replaceChildren(...s.second.map((b) => {
+    const el = document.createElement('button'); el.type = 'button'; el.className = 'second'
+    fill(el, b, 13)
+    return el
+  }))
+  if (kindChanged && root.classList.contains('confirming') && s.kind !== 'warn') root.classList.remove('confirming')
+
+  if (!prev) {
+    root.classList.add('shown')
+    main.focus({ preventScroll: true })
+    // From the next draw on, changes animate.
+    requestAnimationFrame(() => requestAnimationFrame(() => root.classList.add('live')))
+  }
+  prev = s
+  size()
+}
+
+// Leaving: fade, then the tray closes the window.
+window.leave = function () {
+  root.classList.add('leaving')
+  setTimeout(() => send('close'), 120)
+}
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button')
+  if (!b) return
+  if (b.id === 'cancel') return cancelRestart()
+  if (b.id === 'restart-now') { root.classList.remove('confirming'); send('restart'); return }
+  press(b.dataset.action)
+})
+
+function buttons() {
+  return [...document.querySelectorAll('button')].filter((b) => b.offsetParent !== null)
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    if (root.classList.contains('confirming')) return cancelRestart()
+    return window.leave()
+  }
+  if (e.key === 'Enter' && !(document.activeElement instanceof HTMLButtonElement)) {
+    e.preventDefault()
+    ;(root.classList.contains('confirming') ? $('restart-now') : $('main')).click()
+    return
+  }
+  const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]
+  if (e.key === 'Tab' || step) root.classList.add('kbd')
+  if (step) {
+    e.preventDefault()
+    const list = buttons()
+    const i = list.indexOf(document.activeElement)
+    list[(i + step + list.length) % list.length].focus()
+  }
+})
+document.addEventListener('mousedown', () => root.classList.remove('kbd'))
+
+// The ring glides to whichever button has keyboard focus.
+document.addEventListener('focusin', (e) => {
+  if (!(e.target instanceof HTMLButtonElement) || !root.classList.contains('kbd')) return
+  const p = $('panel').getBoundingClientRect(), r = e.target.getBoundingClientRect(), ring = $('focus-ring')
+  ring.style.transform = `translate(${r.left - p.left - 4}px, ${r.top - p.top - 4}px)`
+  ring.style.width = r.width + 8 + 'px'
+  ring.style.height = r.height + 8 + 'px'
+})
+
+// Loaded (after the tray's setup): ask for the first draw.
+if (location.hash !== '#demo') document.addEventListener('DOMContentLoaded', () => send('ready'))
+
+// panel.html#demo in a browser: the four states in turn, to look at the design and the motion.
+if (location.hash === '#demo') {
+  const rows = (sync, backup, phone, extra) => [
+    { key: 'sync', label: 'Last sync', value: sync, action: null },
+    { key: 'backup', label: 'Last backup', value: backup, action: null },
+    phone,
+    ...(extra || []),
+    { key: 'version', label: 'Version', value: '1.4.5 · unofficial', action: null },
+  ]
+  const on = { key: 'phone', label: 'Phone', value: 'your-mac.ts.net', action: null }
+  const b = (id, label) => ({ id, label })
+  const states = [
+    { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('3 minutes ago', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
+    { kind: 'warn', title: 'Partly running', sub: 'The web page stopped answering at 12:31', rows: rows('3 minutes ago', 'Today', { key: 'phone', label: 'Phone', value: 'Off', action: b('phone', 'Turn on…') }, [{ key: 'update', label: 'Update', value: '1.4.6', action: b('update', 'Update…') }]), main: b('restart', 'Restart the server…'), second: [b('open', 'Open openGym'), b('log', 'Show log')] },
+    { kind: 'down', title: 'Offline', sub: 'Stopped at 12:40 · it retries by itself', rows: rows('2 hours ago', '2026-11-28', { key: 'phone', label: 'Phone', value: 'Unreachable while offline', action: null }), main: b('start', 'Start server'), second: [b('log', 'Show log'), b('open', 'Open openGym')] },
+    { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('just now', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
+  ]
+  document.body.style.padding = '40px'
+  let i = 0
+  window.render(states[0])
+  setInterval(() => { i = (i + 1) % states.length; window.render(states[i]) }, 2500)
+}
+</script>
+</body>
+</html>

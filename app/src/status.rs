@@ -32,6 +32,20 @@ pub struct Status {
     pub update: Option<String>,
     /// Where the last set-up / phone / upgrade flow stopped, when it did not finish.
     pub flow_problem: Option<String>,
+    /// When partly running: which part stopped answering.
+    pub problem: Option<String>,
+}
+
+/// The state from the three checks, and, when partly running, which part failed first.
+fn judge(api: bool, web: bool, remote: bool) -> (State, Option<String>) {
+    let problem = |t: &str| Some(t.to_string());
+    match (api, web, remote) {
+        (true, true, true) => (State::Up, None),
+        (false, false, _) => (State::Down, None),
+        (false, _, _) => (State::Partial, problem("openGym stopped answering")),
+        (_, false, _) => (State::Partial, problem("The web page stopped answering")),
+        _ => (State::Partial, problem("Your phone can't reach it through Tailscale")),
+    }
 }
 
 const UPSTREAM: &str = "https://raw.githubusercontent.com/DuarteSantos8/openGym/main/api/package.json";
@@ -59,17 +73,13 @@ pub fn read(p: &Paths) -> Status {
     let origin = env.as_deref().and_then(|e| env_value(e, "ORIGIN"));
     let phone = origin.filter(|o| o.starts_with("https://"));
     // No settings = never set up: nothing to ask (and the ports would only be guesses).
-    let state = env.as_deref().map_or(State::Down, |e| {
+    let (state, problem) = env.as_deref().map_or((State::Down, None), |e| {
         let local = local_agent();
         let port = |k, d: u16| env_value(e, k).and_then(|v| v.parse().ok()).unwrap_or(d);
         let api = answers(&local, &format!("http://127.0.0.1:{}/api/health", port("PORT", 3000)));
         let web = answers(&local, &format!("http://127.0.0.1:{}/", port("WEB_PORT", 8080)));
         let remote = phone.as_ref().is_none_or(|o| answers(&agent(), &format!("{}/api/health", o.trim_end_matches('/'))));
-        match (api, web, remote) {
-            (true, true, true) => State::Up,
-            (false, false, _) => State::Down,
-            _ => State::Partial,
-        }
+        judge(api, web, remote)
     });
     // shortcut: the version of the files on disk, not of the running process; they differ only
     // between an upgrade and the restart. The server has no version route.
@@ -88,6 +98,7 @@ pub fn read(p: &Paths) -> Status {
         last_backup: backup::last_backup(p),
         phone,
         flow_problem: flow_problem(&p.root),
+        problem,
     }
 }
 
@@ -233,6 +244,15 @@ mod tests {
         let s = read(&p);
         assert_eq!((s.state, s.phone.as_deref()), (State::Partial, Some(format!("https://127.0.0.1:{closed}").as_str())));
         fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn problem_names_first_failing_part() {
+        assert_eq!(judge(false, true, true), (State::Partial, Some("openGym stopped answering".into())));
+        assert_eq!(judge(true, false, true), (State::Partial, Some("The web page stopped answering".into())));
+        assert_eq!(judge(true, true, false), (State::Partial, Some("Your phone can't reach it through Tailscale".into())));
+        assert_eq!(judge(true, true, true), (State::Up, None));
+        assert_eq!(judge(false, false, true), (State::Down, None));
     }
 
     #[test]
