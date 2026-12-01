@@ -39,6 +39,30 @@ test('the window is sized from the layout height, never a mid-animation (scaled)
   assert.match(html, /html, body \{[^}]*overflow: hidden/)
 })
 
+test('the size is sent at once, not on an animation frame: the window is hidden until it arrives', () => {
+  // Hidden web views pause animation frames, so a size sent from one would never show the panel.
+  assert.match(script, /function size\(\) \{ send\('size:'/)
+})
+
+test('a held Enter never answers the restart question it opened', () => {
+  assert.match(script, /e\.key === 'Enter' && e\.repeat\) return e\.preventDefault\(\)/)
+})
+
+test('screen readers: the restart buttons carry the question, row buttons name their row', () => {
+  assert.match(html, /id="restart-now"[^>]*aria-describedby="ask"/)
+  assert.match(html, /id="ask"/)
+  assert.match(script, /aria-label', `\$\{r\.action\.label\} \(\$\{r\.label\}\)`/)
+})
+
+test('a refresh that changes nothing rewrites nothing in the live status band', () => {
+  assert.match(script, /text\(\$\('title'\), s\.title\)/)
+  assert.match(script, /text\(\$\('sub'\), extra\.busy \|\| s\.sub\)/)
+})
+
+test('second-row buttons are kept by action, so focus keeps its meaning', () => {
+  assert.match(script, /oldSecond\.get\(b\.id\)/)
+})
+
 test('Esc closes the panel', () => {
   assert.match(script, /key\s*===\s*['"]Escape['"]/)
   assert.match(script, /send\(['"]close['"]\)/)

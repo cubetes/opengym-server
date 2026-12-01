@@ -125,6 +125,7 @@ html.confirming .confirm { display: flex; animation: swap 160ms ease-out; }
 html.confirming .choose { display: none; }
 .choose { display: flex; flex-direction: column; gap: 8px; }
 /* Keyboard focus: one ring that glides to the next button, so you can follow where you are. */
+.facts dd { user-select: text; -webkit-user-select: text; }
 .focus-ring { position: absolute; left: 0; top: 0; pointer-events: none; border: 2px solid var(--focus); border-radius: 11px; opacity: 0; }
 html.kbd .focus-ring { opacity: 1; }
 html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, height 160ms ease; }
@@ -153,7 +154,7 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
       <path class="cross" d="M12.5 12.5l9 9M21.5 12.5l-9 9"></path>
     </svg>
     <div class="band-text">
-      <div class="title" id="title">Checking…</div>
+      <div class="title" id="title" role="heading" aria-level="1">Checking…</div>
       <div class="sub" id="sub"></div>
     </div>
   </div>
@@ -164,10 +165,10 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
       <div class="row2" id="second"></div>
     </div>
     <div class="confirm" id="confirm">
-      <p>Restart now? openGym is unreachable for a few seconds.</p>
+      <p id="ask">Restart now? openGym is unreachable for a few seconds.</p>
       <div class="row2">
-        <button type="button" class="second" id="cancel">Cancel</button>
-        <button type="button" class="main" id="restart-now" style="flex: 1 1 0">Restart</button>
+        <button type="button" class="second" id="cancel" aria-describedby="ask">Cancel</button>
+        <button type="button" class="main" id="restart-now" style="flex: 1 1 0" aria-describedby="ask">Restart</button>
       </div>
     </div>
   </div>
@@ -220,25 +221,40 @@ function fill(button, b, size) {
   button.replaceChildren(svg(ICON[b.id], size), document.createTextNode(b.label))
 }
 
-function press(id) {
+// Sets text only when it changed: the status band is a live region, and a rewrite is read out again.
+function text(el, v) { if (el.textContent !== v) el.textContent = v }
+
+let opener = null
+function press(id, from) {
   if (!HANDLED.includes(id)) return
-  if (id === 'restart') return askRestart()
+  if (id === 'restart') return askRestart(from)
   send(id)
 }
 
-function askRestart() {
+function askRestart(from) {
+  opener = from
   root.classList.add('confirming')
   $('restart-now').focus()
   size()
 }
 function cancelRestart() {
   root.classList.remove('confirming')
-  $('main').focus()
+  ;(opener && opener.isConnected && opener.offsetParent ? opener : $('main')).focus()
   size()
 }
 
+// The ring sits on the focused button; called again whenever buttons may have moved.
+function placeRing() {
+  const el = document.activeElement
+  if (!(el instanceof HTMLButtonElement) || !root.classList.contains('kbd')) return
+  const p = $('panel').getBoundingClientRect(), r = el.getBoundingClientRect(), ring = $('focus-ring')
+  ring.style.transform = `translate(${r.left - p.left - 4}px, ${r.top - p.top - 4}px)`
+  ring.style.width = r.width + 8 + 'px'
+  ring.style.height = r.height + 8 + 'px'
+}
+
 // The layout height: the opening grow (a scale) must not shrink the window.
-function size() { requestAnimationFrame(() => send('size:' + Math.ceil($('panel').offsetHeight))) }
+function size() { send('size:' + Math.ceil($('panel').offsetHeight)); requestAnimationFrame(placeRing) }
 
 // The tray says which system and on which side of the icon the panel sits (it grows from there).
 window.setup = function (o) {
@@ -259,9 +275,9 @@ window.render = function (s, extra) {
   root.dataset.kind = s.kind
   root.classList.toggle('restarting', !!extra.busy)
   if (prev && prev.title !== s.title) replay($('title'), 'swap')
-  $('title').textContent = s.title
+  text($('title'), s.title)
   // While a start or restart runs: what it's doing, and the arc orbits the mark.
-  $('sub').textContent = extra.busy || s.sub
+  text($('sub'), extra.busy || s.sub)
 
   const facts = $('facts')
   const old = new Map([...facts.children].map((el) => [el.dataset.key, el]))
@@ -282,6 +298,7 @@ window.render = function (s, extra) {
     if (r.action) {
       const b = had || document.createElement('button')
       b.type = 'button'; b.className = 'small'; b.dataset.action = r.action.id; b.textContent = r.action.label
+      b.setAttribute('aria-label', `${r.action.label} (${r.label})`)
       if (!had) el.append(b)
     } else if (had) had.remove()
     return el
@@ -292,8 +309,10 @@ window.render = function (s, extra) {
   if (prev && prev.main.label !== s.main.label) replay(main, 'swap')
   fill(main, s.main, 15)
   const second = $('second')
-  place(second, s.second.map((b, i) => {
-    let el = second.children[i]
+  // Kept by action, so the focused button keeps its meaning when the state changes.
+  const oldSecond = new Map([...second.children].map((el) => [el.dataset.action, el]))
+  place(second, s.second.map((b) => {
+    let el = oldSecond.get(b.id)
     if (!el) { el = document.createElement('button'); el.type = 'button'; el.className = 'second' }
     fill(el, b, 13)
     return el
@@ -321,7 +340,7 @@ document.addEventListener('click', (e) => {
   if (!b) return
   if (b.id === 'cancel') return cancelRestart()
   if (b.id === 'restart-now') { root.classList.remove('confirming'); send('restart'); return }
-  press(b.dataset.action)
+  press(b.dataset.action, b)
 })
 
 function buttons() {
@@ -329,6 +348,9 @@ function buttons() {
 }
 
 document.addEventListener('keydown', (e) => {
+  // A held Enter must not answer the restart question it just opened.
+  if (e.key === 'Enter' && e.repeat) return e.preventDefault()
+  if (!['Shift', 'Control', 'Alt', 'Meta', 'Escape'].includes(e.key)) root.classList.add('kbd')
   if (e.key === 'Escape') {
     if (root.classList.contains('confirming')) return cancelRestart()
     return window.leave()
@@ -339,7 +361,6 @@ document.addEventListener('keydown', (e) => {
     return
   }
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]
-  if (e.key === 'Tab' || step) root.classList.add('kbd')
   if (step) {
     e.preventDefault()
     const list = buttons()
@@ -350,13 +371,8 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('mousedown', () => root.classList.remove('kbd'))
 
 // The ring glides to whichever button has keyboard focus.
-document.addEventListener('focusin', (e) => {
-  if (!(e.target instanceof HTMLButtonElement) || !root.classList.contains('kbd')) return
-  const p = $('panel').getBoundingClientRect(), r = e.target.getBoundingClientRect(), ring = $('focus-ring')
-  ring.style.transform = `translate(${r.left - p.left - 4}px, ${r.top - p.top - 4}px)`
-  ring.style.width = r.width + 8 + 'px'
-  ring.style.height = r.height + 8 + 'px'
-})
+document.addEventListener('focusin', placeRing)
+document.addEventListener('animationend', placeRing)
 
 // Loaded (after the tray's setup): ask for the first draw.
 if (location.hash !== '#demo') document.addEventListener('DOMContentLoaded', () => send('ready'))

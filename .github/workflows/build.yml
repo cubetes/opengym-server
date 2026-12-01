@@ -28,6 +28,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 26
+      - run: node --test test/*.test.mjs
       - id: tag
         env:
           TAG_INPUT: ${{ inputs.tag }}
@@ -124,6 +125,38 @@ jobs:
           node test/server-check.mjs "$WEB" "$API" "$RES" "$OPENGYM_SERVER_HOME"
           # localhost, not 127.0.0.1: passkeys are tied to RP_ID=localhost.
           node test/e2e.mjs "http://localhost:$WEB" "${{ needs.prepare.outputs.tag }}"
+      # The real panel with the server up, photographed on each system. A runner without a
+      # usable desktop only loses the picture, never the build.
+      - name: Photograph the panel
+        continue-on-error: true
+        env:
+          OPENGYM_TRAY_OPEN_PANEL: "1"
+        run: |
+          TRAY="$(dirname "$EXE")/opengym-server-tray"
+          SHOT="$RUNNER_TEMP/panel-${{ matrix.target }}.png"
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -yq xvfb imagemagick libwebkit2gtk-4.1-0 libayatana-appindicator3-1 > /dev/null
+            export DISPLAY=:99 WEBKIT_DISABLE_DMABUF_RENDERER=1
+            Xvfb :99 -screen 0 1600x1000x24 & sleep 2
+            dbus-run-session -- "$TRAY" > "$RUNNER_TEMP/tray.log" 2>&1 &
+          else
+            "$TRAY" > "$RUNNER_TEMP/tray.log" 2>&1 &
+          fi
+          sleep 15
+          case $RUNNER_OS in
+            macOS) screencapture -x "$SHOT" ;;
+            Windows) powershell -NoProfile -Command "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds; \$i = New-Object System.Drawing.Bitmap \$b.Width, \$b.Height; [System.Drawing.Graphics]::FromImage(\$i).CopyFromScreen(\$b.Location, [System.Drawing.Point]::Empty, \$b.Size); \$i.Save('$(cygpath -w "$SHOT")')" ;;
+            Linux) import -window root "$SHOT" ;;
+          esac
+          if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM opengym-server-tray.exe || true; else pkill -f opengym-server-tray || true; fi
+          echo "--- tray log"; cat "$RUNNER_TEMP/tray.log"
+          [ -s "$SHOT" ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: panel-${{ matrix.target }}
+          path: ${{ runner.temp }}/panel-*.png
+          if-no-files-found: warn
       - if: always()
         run: '"$EXE" uninstall --yes'
       - name: Nothing left running
