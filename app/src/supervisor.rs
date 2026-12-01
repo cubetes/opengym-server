@@ -74,6 +74,7 @@ struct Kid {
     cwd: PathBuf,
     args: Vec<OsString>,
     env: Vec<(&'static str, PathBuf)>,
+    port: u16,
     proc: Option<Child>,
     since: Instant,
     delay: Duration,
@@ -81,7 +82,16 @@ struct Kid {
 }
 
 impl Kid {
-    fn start(&mut self, node: &Path) {
+    /// A port held by someone else is named (log + `port-taken` for the status), not fought over.
+    fn start(&mut self, node: &Path, root: &Path) {
+        let taken = root.join("port-taken");
+        if !crate::settings::is_port_free(self.port) {
+            let _ = fs::write(&taken, self.port.to_string());
+            return self.stopped(&format!("can't start: another program is using port {}", self.port));
+        }
+        if fs::read_to_string(&taken).is_ok_and(|t| t == self.port.to_string()) {
+            let _ = fs::remove_file(&taken);
+        }
         if fs::metadata(&self.log).is_ok_and(|m| m.len() > ROTATE_AT) {
             let _ = fs::rename(&self.log, self.log.with_extension("log.1"));
         }
@@ -157,7 +167,8 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
     let mut env_flag = OsString::from("--env-file=");
     env_flag.push(&env);
     let env_arg = |rest: &[&Path]| -> Vec<OsString> { std::iter::once(env_flag.clone()).chain(rest.iter().map(|x| x.as_os_str().to_owned())).collect() };
-    let kid = |name, log: &str, cwd: PathBuf, args, env| Kid { name, log: p.logs.join(log), cwd, args, env, proc: None, since: now, delay: Duration::ZERO, due: now };
+    let kid = |name, log: &str, cwd: PathBuf, args, env, port| Kid { name, log: p.logs.join(log), cwd, args, env, port, proc: None, since: now, delay: Duration::ZERO, due: now };
+    let text = fs::read_to_string(&env).unwrap_or_default();
     let mut kids = [
         kid(
             "API",
@@ -165,9 +176,17 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
             server.join("api"),
             env_arg(&[Path::new("--require"), &server.join("bind-local.cjs"), Path::new("server.js")]),
             vec![("DATA_DIR", p.data()), ("NODE_ENV", "production".into())],
+            crate::settings::env_port(&text, "PORT", 3000),
         ),
         // The media are downloaded into the data folder, not shipped (their licence).
-        kid("web server", "web.log", server.clone(), env_arg(&[Path::new("web.mjs")]), vec![("DIST", server.join("dist")), ("MEDIA", p.media())]),
+        kid(
+            "web server",
+            "web.log",
+            server.clone(),
+            env_arg(&[Path::new("web.mjs")]),
+            vec![("DIST", server.join("dist")), ("MEDIA", p.media())],
+            crate::settings::env_port(&text, "WEB_PORT", 8080),
+        ),
     ];
     note(&api_log, &format!("starting (process {})", std::process::id()));
     let mut backup_at: Option<Instant> = None;
@@ -176,7 +195,7 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
             match k.proc.as_mut().map(|c| c.try_wait()) {
                 Some(Ok(Some(status))) => k.stopped(&format!("stopped ({status})")),
                 Some(_) => {}
-                None if Instant::now() >= k.due => k.start(&p.node()),
+                None if Instant::now() >= k.due => k.start(&p.node(), &p.root),
                 None => {}
             }
         }
@@ -245,6 +264,27 @@ mod tests {
         assert_eq!(next_delay(s(32), s(2)), s(60));
         assert_eq!(next_delay(s(60), s(299)), s(60));
         assert_eq!(next_delay(s(60), s(300)), s(1));
+    }
+
+    #[test]
+    fn taken_port_is_named_not_fought_over() {
+        let p = temp("port-taken");
+        fs::create_dir_all(&p.logs).unwrap();
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = held.local_addr().unwrap().port();
+        let now = Instant::now();
+        let mut k = Kid { name: "API", log: p.logs.join("api.log"), cwd: p.root.clone(), args: vec![], env: vec![], port, proc: None, since: now, delay: Duration::ZERO, due: now };
+        let node = p.root.join("no-node-here");
+        k.start(&node, &p.root);
+        assert!(k.proc.is_none());
+        assert_eq!(fs::read_to_string(p.root.join("port-taken")).unwrap(), port.to_string());
+        let log = fs::read_to_string(p.logs.join("api.log")).unwrap();
+        assert!(log.contains(&format!("another program is using port {port}")), "{log}");
+        // Free again: the note goes, whatever happens to the start itself.
+        drop(held);
+        k.start(&node, &p.root);
+        assert!(!p.root.join("port-taken").exists());
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     #[test]

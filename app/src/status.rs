@@ -79,7 +79,11 @@ pub fn read(p: &Paths) -> Status {
         let api = answers(&local, &format!("http://127.0.0.1:{}/api/health", port("PORT", 3000)));
         let web = answers(&local, &format!("http://127.0.0.1:{}/", port("WEB_PORT", 8080)));
         let remote = phone.as_ref().is_none_or(|o| answers(&agent(), &format!("{}/api/health", o.trim_end_matches('/'))));
-        judge(api, web, remote)
+        // Whoever answers on a port the runner couldn't take isn't openGym Server; only a live runner's note counts.
+        match crate::supervisor::running(&p.root).and_then(|_| fs::read_to_string(p.root.join("port-taken")).ok()) {
+            Some(port) if api || web => (State::Partial, Some(format!("Another program is using port {}", port.trim()))),
+            _ => judge(api, web, remote),
+        }
     });
     // shortcut: the version of the files on disk, not of the running process; they differ only
     // between an upgrade and the restart. The server has no version route.
@@ -218,21 +222,37 @@ mod tests {
         fs::remove_dir_all(&p.root).unwrap();
     }
 
+    /// A stand-in for the API or web.mjs on a free port.
+    fn serve() -> u16 {
+        let s = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = s.server_addr().to_ip().unwrap().port();
+        std::thread::spawn(move || {
+            for r in s.incoming_requests() {
+                let _ = r.respond(tiny_http::Response::from_string("ok"));
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn stranger_on_our_port_is_not_online() {
+        let p = temp("status-stranger");
+        fs::write(p.root.join(".upstream-check"), format!("{}\n\n", now())).unwrap();
+        let (api, web) = (serve(), serve());
+        fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\n")).unwrap();
+        fs::write(p.root.join("port-taken"), api.to_string()).unwrap();
+        assert_eq!(read(&p).state, State::Up, "a note left by a runner that is gone means nothing");
+        let _runner = crate::supervisor::lock(&p.root).unwrap();
+        let s = read(&p);
+        assert_eq!((s.state, s.problem), (State::Partial, Some(format!("Another program is using port {api}"))));
+        drop(_runner);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
     #[test]
     fn status_up_and_partial() {
         let p = temp("status-up");
         fs::write(p.root.join(".upstream-check"), format!("{}\n\n", now())).unwrap();
-        // Stand-ins for the API and web.mjs on free ports.
-        let serve = || {
-            let s = tiny_http::Server::http("127.0.0.1:0").unwrap();
-            let port = s.server_addr().to_ip().unwrap().port();
-            std::thread::spawn(move || {
-                for r in s.incoming_requests() {
-                    let _ = r.respond(tiny_http::Response::from_string("ok"));
-                }
-            });
-            port
-        };
         let (api, web) = (serve(), serve());
         fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\nORIGIN=http://localhost:{web}\n")).unwrap();
         assert_eq!(read(&p).state, State::Up);
