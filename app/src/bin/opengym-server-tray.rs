@@ -69,7 +69,7 @@ fn menu_texts(s: &Status, phone: &PhoneStatus, today: &str, now: u64) -> Texts {
     };
     Texts {
         status: format!("{mark} {}", state_text(s.state)),
-        version: format!("Version {} · Unofficial server", s.version),
+        version: format!("Version {} · Unofficial server", status::version_label(s)),
         activity: format!("{sync} · {backup}"),
         phone,
         update: s.update.as_ref().map(|u| format!("Update available: {u} …")),
@@ -825,7 +825,7 @@ mod tests {
             t,
             Texts {
                 status: "● openGym is running".into(),
-                version: "Version 1.4.5 · Unofficial server".into(),
+                version: "Version 1.4.5 · build 1 · Unofficial server".into(),
                 activity: "Last sync 5 minutes ago · Last backup today".into(),
                 phone: "Turn on phone access…".into(),
                 update: None,

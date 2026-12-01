@@ -116,6 +116,14 @@ pub fn ago(then: u64, now: u64) -> String {
     }
 }
 
+/// "1.4.5 · build 7": openGym's version and which package of this app is installed.
+pub fn version_label(s: &Status) -> String {
+    match s.build.as_deref().and_then(|b| b.rsplit_once('-')) {
+        Some((_, n)) => format!("{} · build {n}", s.version),
+        None => s.version.clone(),
+    }
+}
+
 /// openGym's version in the app files.
 pub fn version(p: &Paths) -> String {
     json(&p.server().join("api").join("package.json")).and_then(|j| j["version"].as_str().map(String::from)).unwrap_or_else(|| "unknown".into())
@@ -263,6 +271,17 @@ mod tests {
         fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\nORIGIN=https://127.0.0.1:{closed}\n")).unwrap();
         let s = read(&p);
         assert_eq!((s.state, s.phone.as_deref()), (State::Partial, Some(format!("https://127.0.0.1:{closed}").as_str())));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn version_label_names_the_build() {
+        let p = temp("version-label");
+        let mut s = read(&p);
+        (s.version, s.build) = ("1.4.5".into(), Some("1.4.5-7".into()));
+        assert_eq!(version_label(&s), "1.4.5 · build 7");
+        s.build = None; // run from source: no build.txt
+        assert_eq!(version_label(&s), "1.4.5");
         fs::remove_dir_all(&p.root).unwrap();
     }
 

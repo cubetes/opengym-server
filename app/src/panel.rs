@@ -61,7 +61,7 @@ pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u6
     if let Some(u) = &s.update {
         rows.push(row("update", "Update", u.clone(), Some(button("update", "Update…"))));
     }
-    rows.push(row("version", "Version", format!("{} · unofficial", s.version), None));
+    rows.push(row("version", "Version", format!("{} · unofficial", status::version_label(s)), None));
     let at = |text: &str| bad_since.map_or(text.to_string(), |t| format!("{text} at {}", clock(t)));
     let (kind, title, sub, main, second) = match s.state {
         State::Up => ("ok", "Online", "Everything is running".to_string(), open, vec![log, button("restart", "Restart…")]),
@@ -113,7 +113,7 @@ mod tests {
         let p = panel_state(Some(&status(State::Up)), &PhoneStatus::On("https://my-mac.tail1234.ts.net/".into()), None, "2026-11-29", NOW);
         assert_eq!((p.kind, p.title.as_str(), p.sub.as_str()), ("ok", "Online", "Everything is running"));
         let rows: Vec<(&str, &str)> = p.rows.iter().map(|r| (r.key, r.value.as_str())).collect();
-        assert_eq!(rows, [("sync", "5 minutes ago"), ("backup", "Today"), ("phone", "my-mac"), ("version", "1.4.5 · unofficial")]);
+        assert_eq!(rows, [("sync", "5 minutes ago"), ("backup", "Today"), ("phone", "my-mac"), ("version", "1.4.5 · build 2 · unofficial")]);
         assert_eq!(row(&p, "sync").label, "Last sync");
         assert_eq!(row(&p, "backup").label, "Last backup");
         assert_eq!(p.main, b("open", "Open openGym"));
