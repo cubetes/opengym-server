@@ -135,7 +135,7 @@ jobs:
           TRAY="$(dirname "$EXE")/opengym-server-tray"
           SHOT="$RUNNER_TEMP/panel-${{ matrix.target }}.png"
           if [ "$RUNNER_OS" = Linux ]; then
-            sudo apt-get install -yq xvfb imagemagick libwebkit2gtk-4.1-0 libayatana-appindicator3-1 > /dev/null
+            sudo apt-get update -q > /dev/null && sudo apt-get install -yq xvfb imagemagick libwebkit2gtk-4.1-0 libayatana-appindicator3-1 > /dev/null
             export DISPLAY=:99 WEBKIT_DISABLE_DMABUF_RENDERER=1
             Xvfb :99 -screen 0 1600x1000x24 & sleep 2
             dbus-run-session -- "$TRAY" > "$RUNNER_TEMP/tray.log" 2>&1 &
