@@ -1,22 +1,70 @@
 # openGym Server (unofficial)
 
 Runs [openGym](https://github.com/DuarteSantos8/openGym) on your own computer: macOS, Windows or
-Linux. A tray icon shows whether it's up, a command line does the rest, and the server starts with
-the computer. Your phone reaches it through [Tailscale](https://tailscale.com).
+Linux. The server starts with the computer. An icon shows whether it is up. Your phone reaches it
+through [Tailscale](https://tailscale.com).
 
 This is not part of openGym and not made by its authors.
 
 Work in progress: no release yet.
 
-Click the icon for its panel: whether openGym is up, the last sync and backup, phone access, and
-buttons to open, restart or start it. Right-click for the same as a menu. On Linux the icon only has
-the menu; its first item opens the panel.
+## Install
 
-The panel uses the system's web view: built into macOS and Windows 10/11 (WebView2); on Linux it
-needs WebKitGTK (`libwebkit2gtk-4.1-0` on Debian and Ubuntu). A computer without a screen doesn't
-need it.
+### Mac
 
-## Command line
+1. Open the `.dmg` and drag **openGym Server** to Applications.
+2. Open it from Applications. The app isn't notarised by Apple, so macOS stops it the first time.
+   Open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway**.
+3. A page opens in your browser and shows each set-up step as it runs.
+
+### Windows
+
+1. Unzip the `.zip` anywhere, for example in Downloads.
+2. Open the **openGym Server** folder and run `opengym-server-tray.exe`.
+   Windows SmartScreen may warn that the app is unknown. Click **More info**, then **Run anyway**.
+3. Set-up copies the app to `%LOCALAPPDATA%\Programs\openGym Server`. After that you can delete the
+   unzipped folder.
+
+The panel uses Microsoft Edge WebView2. It is part of Windows 10 and 11.
+
+### Linux
+
+1. Unpack the `.tar.gz`: `tar -xzf openGym-Server-*-linux-x64.tar.gz`
+2. With a desktop: run `opengym-server/opengym-server-tray`. Without a screen: see
+   [Computers without a screen](#computers-without-a-screen).
+3. Set-up copies the app to `~/.local/share/opengym-server/app` and puts the `opengym-server`
+   command in `~/.local/bin`.
+
+The icon and panel need two system libraries. On Debian and Ubuntu:
+
+```
+sudo apt install libwebkit2gtk-4.1-0 libayatana-appindicator3-1
+```
+
+The server starts as a systemd user service. If set-up asks for it, run
+`sudo loginctl enable-linger $USER` once, so the server also starts when nobody is logged in.
+
+## First run
+
+Set-up runs once and shows its progress in the browser:
+
+- It writes your settings. The server uses ports 3000 and 8080, or the next free ones if those are
+  taken.
+- It sets the server, and the icon, to start with the computer.
+- It starts the server and waits for it to answer.
+- It downloads the exercise pictures from openGym.
+
+At the end it opens openGym. Turn on phone access before you create your account (see below), so the
+account is made at the address your phone will use.
+
+## Everyday use
+
+Click the icon for its panel. It shows whether openGym is up, the last sync from your phone, the last
+backup, and phone access. Its buttons open openGym, restart or start the server, and show the log.
+Right-click the icon for the same as a menu. On Linux the icon only has the menu; its first item,
+**Open panel…**, opens the panel.
+
+The command line does the same and more:
 
 ```
 opengym-server setup [--headless|--local] [--yes]
@@ -30,7 +78,61 @@ opengym-server uninstall [--yes]
 opengym-server open
 ```
 
-`--headless` is for a computer without a screen. It needs Tailscale.
+`--yes` answers a step's question for you, for scripts.
+
+## Phone access
+
+Your phone reaches the server through Tailscale, a private network between your own devices.
+
+1. Install Tailscale on the computer and on your phone, and sign in on both with the same account.
+2. In the Tailscale admin console, turn on HTTPS.
+3. Click **Turn on…** next to Phone in the panel, or run `opengym-server phone on`.
+
+This publishes openGym inside your Tailscale network at an address like
+`https://your-computer.your-tailnet.ts.net`. Only your own signed-in devices can open it. Open that
+address on your phone and create your account there.
+
+## Computers without a screen
+
+On a Linux computer with no desktop, set-up runs in the terminal:
+
+```
+opengym-server/opengym-server setup --headless
+```
+
+This mode needs Tailscale, because the phone is the only way in. There is no icon.
+
+## Update
+
+- Mac: drag the new version to Applications, replace the old one, and open it.
+- Windows and Linux: unpack the new version and run its `opengym-server-tray`, as on the first
+  install. It copies the new app files over the old ones and restarts the server. Your data is not
+  touched.
+
+If the icon is already running, it notices the new version and hands over to it.
+
+## Your data and backups
+
+| | Data | Backups | Logs |
+|---|---|---|---|
+| Mac | `~/Library/Application Support/openGym Server` | iCloud Drive `Backups/openGym Server`, or `backups` in the data folder without iCloud Drive | `~/Library/Logs/openGym Server` |
+| Windows | `%APPDATA%\openGym Server` | `backups` in the data folder | `%LOCALAPPDATA%\openGym Server\logs` |
+| Linux | `~/.local/share/opengym-server` | `backups` in the data folder | `~/.local/state/opengym-server` |
+
+The server makes one backup a day and keeps the newest 14. `opengym-server backup` makes today's
+backup now.
+
+## Remove
+
+Click **Uninstall…** in the panel or the menu, or run `opengym-server uninstall`. It asks first, then:
+
+- turns off phone access,
+- stops the server,
+- removes the start entries,
+- removes the app.
+
+Your workouts stay in the data folder, with the backups. Delete that folder yourself if you want
+them gone.
 
 ## Building
 
@@ -40,7 +142,8 @@ Needs Rust, Node 26 and Xcode's command line tools.
 All four packages (Mac, Windows, Linux x64 and arm64) are built and tested by
 `.github/workflows/build.yml`.
 
-Tests: `cargo test --manifest-path app/Cargo.toml` and `node --test test/`.
+Tests: `cargo test --manifest-path app/Cargo.toml --features tray` and
+`node --test test/*.test.mjs`.
 
 ## Licence
 
