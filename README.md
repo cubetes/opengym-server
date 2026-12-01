@@ -6,7 +6,8 @@ through [Tailscale](https://tailscale.com).
 
 This is not part of openGym and not made by its authors.
 
-Work in progress: no release yet.
+Download it from [Releases](https://github.com/cubetes/opengym-server/releases). Early version: on Windows
+and Linux it is tested by the automated build only, not yet on a real desktop.
 
 ## Install
 
