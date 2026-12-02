@@ -8,7 +8,7 @@ const html = readFileSync(new URL('../app/assets/panel.html', import.meta.url), 
 const script = html.slice(html.indexOf('<script>'), html.lastIndexOf('</script>'))
 
 test('every action the tray can send has a handler', () => {
-  for (const id of ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall']) {
+  for (const id of ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall', 'settings']) {
     assert.match(script, new RegExp(`['"]${id}['"]`), `no handling of "${id}"`)
   }
 })

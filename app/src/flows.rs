@@ -79,7 +79,7 @@ fn wait_up(url: &str, secs: u64, local: bool) -> bool {
 }
 
 /// .env rewritten in one go (owner-only on Unix), so a crash never leaves half a file.
-fn write_env(p: &Paths, text: &str) -> io::Result<()> {
+pub fn write_env(p: &Paths, text: &str) -> io::Result<()> {
     let tmp = p.root.join(".env.new");
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);

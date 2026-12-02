@@ -20,6 +20,8 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 const PANEL_HTML: &str = include_str!("../../assets/panel.html");
 const PANEL_W: f64 = 320.0;
+const SETTINGS_HTML: &str = include_str!("../../assets/settings.html");
+const SETTINGS_W: f64 = 480.0;
 
 const RELEASES: &str = "https://github.com/cubetes/opengym-server/releases";
 const PHONE_HELP: &str = "https://github.com/cubetes/opengym-server#phone-access";
@@ -289,10 +291,12 @@ enum Ev {
     Panel(String),
     /// The panel's fade-out is over (or the page didn't answer): drop it.
     PanelGone,
-    /// A while after a panel opened: if its page never drew, the web view is broken.
+    /// A message from the settings page: "ready", "size:<px>", "save:<changes>", "admin", "file" or "close".
+    Settings(String),
+    /// A while after a panel or settings window opened: if its page never drew, the web view is broken.
     NoReady(tao::window::WindowId),
-    /// A start or restart the panel or menu asked for has returned.
-    Done,
+    /// A start or restart the panel, menu or settings asked for has returned (with what went wrong).
+    Done(Option<String>),
     Seen(Box<Seen>),
     Quit,
 }
@@ -397,27 +401,102 @@ fn open_panel(target: &EventLoopWindowTarget<Ev>, icon: Rect, monitor: Rect, pro
     let _ = window_vibrancy::apply_acrylic(&window, Some((0, 0, 0, 0)));
     let from = if up { "bottom" } else { "top" };
     let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+    let init = format!("window.addEventListener('DOMContentLoaded', () => window.setup({{os: '{os}', from: '{from}'}}))");
+    let view = web_view(&window, PANEL_HTML, true, Some(init), move |m| {
+        let _ = proxy.send_event(Ev::Panel(m));
+    })?;
+    Ok(PanelWin { view, window, icon, monitor, leaving: false, shown: false })
+}
+
+/// One of our pages in `window`; its messages go to `to_loop`.
+fn web_view(window: &Window, html: &str, transparent: bool, init: Option<String>, to_loop: impl Fn(String) + 'static) -> Result<wry::WebView, String> {
     let builder = wry::WebViewBuilder::new()
-        .with_html(PANEL_HTML)
-        .with_transparent(true)
-        .with_initialization_script(format!("window.addEventListener('DOMContentLoaded', () => window.setup({{os: '{os}', from: '{from}'}}))"))
+        .with_html(html)
+        .with_transparent(transparent)
         // Only our own page (WebKit names it about:blank, WebView2 a data: URL): a dropped link
         // must not load another page that could then send the tray actions.
         .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:"))
         .with_drag_drop_handler(|_| true)
-        .with_ipc_handler(move |req| {
-            let _ = proxy.send_event(Ev::Panel(req.body().clone()));
-        });
+        .with_ipc_handler(move |req| to_loop(req.body().clone()));
+    let builder = match init {
+        Some(js) => builder.with_initialization_script(js),
+        None => builder,
+    };
     #[cfg(not(all(unix, not(target_os = "macos"))))]
-    let view = builder.build(&window);
+    let view = builder.build(window);
     #[cfg(all(unix, not(target_os = "macos")))]
     let view = {
         use tao::platform::unix::WindowExtUnix;
         use wry::WebViewBuilderExtUnix;
         builder.build_gtk(window.default_vbox().ok_or("no window box")?)
     };
-    let view = view.map_err(|e| e.to_string())?;
-    Ok(PanelWin { view, window, icon, monitor, leaving: false, shown: false })
+    view.map_err(|e| e.to_string())
+}
+
+/// The settings window: a normal window, so it stays while you type (the panel closes on focus loss).
+struct SettingsWin {
+    // Dropped in this order: the web view before the window it lives in.
+    view: wry::WebView,
+    window: Window,
+    monitor: Rect,
+    /// Made visible on the page's first size, so it never shows empty or at a guessed height.
+    shown: bool,
+}
+
+/// The settings window's (x, y, height) on screen `m` for a page `content` px tall: centred, never
+/// taller than the screen less 80 px (the page scrolls then), at least 40 px from the top.
+fn settings_frame(content: f64, m: Rect) -> (f64, f64, f64) {
+    let h = content.min(m.h - 80.0).max(200.0);
+    (m.x + ((m.w - SETTINGS_W) / 2.0).max(0.0), m.y + ((m.h - h) / 2.0).max(40.0), h)
+}
+
+impl SettingsWin {
+    fn place(&mut self, content: f64) {
+        let (x, y, h) = settings_frame(content, self.monitor);
+        self.window.set_inner_size(LogicalSize::new(SETTINGS_W, h));
+        // Centred once; later sizes (a message under a field) keep it where it is.
+        if !self.shown {
+            self.shown = true;
+            self.window.set_outer_position(LogicalPosition::new(x, y));
+            self.window.set_visible(true);
+            self.window.set_focus();
+        }
+    }
+}
+
+fn open_settings(target: &EventLoopWindowTarget<Ev>, monitor: Rect, proxy: &EventLoopProxy<Ev>) -> Result<SettingsWin, String> {
+    let (x, y, h) = settings_frame(600.0, monitor);
+    let window = WindowBuilder::new()
+        .with_title("openGym Server Settings")
+        .with_resizable(false)
+        .with_visible(false)
+        .with_inner_size(LogicalSize::new(SETTINGS_W, h))
+        .with_position(LogicalPosition::new(x, y))
+        .build(target)
+        .map_err(|e| e.to_string())?;
+    let to_loop = proxy.clone();
+    let view = web_view(&window, SETTINGS_HTML, false, None, move |m| {
+        let _ = to_loop.send_event(Ev::Settings(m));
+    })?;
+    let (id, proxy) = (window.id(), proxy.clone());
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        let _ = proxy.send_event(Ev::NoReady(id));
+    });
+    Ok(SettingsWin { view, window, monitor, shown: false })
+}
+
+/// The settings page's render call: what openGym uses now.
+fn settings_script(q: &Paths) -> String {
+    format!("render({})", settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default()))
+}
+
+/// Writes the page's changes into .env (checked again, other lines kept). Err says why nothing changed.
+fn save_settings(q: &Paths, changes: &str) -> Result<(), String> {
+    let file = q.env_file();
+    let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
+    let text = settings::apply_form(&text, changes)?;
+    flows::write_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", file.display()))
 }
 
 /// The panel's render call for what the tray last saw.
@@ -522,14 +601,14 @@ fn main() {
     let item = |text: &str, enabled: bool| MenuItem::new(text, enabled, None);
     let (status_i, version_i, activity_i) = (item("Checking…", false), item("", false), item("", false));
     let (phone_i, update_i) = (item("Phone access…", true), item("", true));
-    let (open_i, restart_i, log_i, uninstall_i, quit_i) =
-        (item("Open openGym", true), item("Restart server", true), item("Show log", true), item("Uninstall…", true), item("Quit icon", true));
+    let (open_i, settings_i, restart_i, log_i, uninstall_i, quit_i) =
+        (item("Open openGym", true), item("Settings…", true), item("Restart server", true), item("Show log", true), item("Uninstall…", true), item("Quit icon", true));
     // Linux trays give no click, only the menu: its first item opens the panel.
     let linux = cfg!(all(unix, not(target_os = "macos")));
     let (panel_i, sep_top, sep) = (item("Open panel…", true), PredefinedMenuItem::separator(), PredefinedMenuItem::separator());
     let menu = Menu::new();
     let mut items: Vec<&dyn IsMenuItem> = if linux { vec![&panel_i, &sep_top] } else { vec![] };
-    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
+    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &settings_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
     menu.append_items(&items).expect("menu");
     let update_at = if linux { 6 } else { 4 };
 
@@ -546,6 +625,20 @@ fn main() {
     let mut current: Option<(Flow, String)> = None;
     let mut last: Option<Box<Seen>> = None;
     let mut panel_win: Option<PanelWin> = None;
+    let mut settings_win: Option<SettingsWin> = None;
+    // A save's restart is running: its end goes to the settings page.
+    let mut saving = false;
+    // The icon has no menu bar, but a Mac text field only copies and pastes through one (Cmd+C/V),
+    // and Cmd+W closes the settings window through it. Set once the app exists (Init).
+    #[cfg(target_os = "macos")]
+    let app_menu = {
+        use tray_icon::menu::Submenu;
+        type P = PredefinedMenuItem;
+        let window = Submenu::with_items("openGym Server", true, &[&P::close_window(None)]).expect("menu");
+        let edit = [P::undo(None), P::redo(None), P::separator(), P::cut(None), P::copy(None), P::paste(None), P::select_all(None)];
+        let edit = Submenu::with_items("Edit", true, &edit.iter().map(|i| i as &dyn IsMenuItem).collect::<Vec<_>>()).expect("menu");
+        Menu::with_items(&[&window as &dyn IsMenuItem, &edit]).expect("menu")
+    };
     // When the panel last closed: the click on the icon that took its focus away must not reopen it.
     let mut closed_at: Option<Instant> = None;
     let mut busy: Option<&'static str> = None;
@@ -572,6 +665,8 @@ fn main() {
                         return;
                     }
                 }
+                #[cfg(target_os = "macos")]
+                app_menu.init_for_nsapp();
                 let opened = match start_flow(&p, &q) {
                     Some(Start::Setup) => show_flow(&mut current, flows::setup(&p, flows::Mode::Local), Some(p.env_file())),
                     Some(Start::Upgrade) => show_flow(&mut current, flows::upgrade(&p), Some(p.env_file())),
@@ -662,6 +757,48 @@ fn main() {
                     panel_win = None;
                     fail_panel(&mut panel_failed, tray.as_ref(), "its page didn't load");
                 }
+                if settings_win.as_ref().is_some_and(|s| s.window.id() == id && !s.shown) {
+                    settings_win = None;
+                    notify("Couldn't open the settings: the page didn't load.");
+                }
+            }
+            Event::UserEvent(Ev::Settings(m)) => match m.as_str() {
+                "ready" => {
+                    if let Some(s) = &settings_win {
+                        let _ = s.view.evaluate_script(&settings_script(&q));
+                    }
+                }
+                "close" => settings_win = None,
+                "admin" => open(&format!("{}/#/admin", settings::address(&fs::read_to_string(q.env_file()).unwrap_or_default()).trim_end_matches('/'))),
+                "file" => {
+                    if let Err(e) = cmd::open_text(&q.env_file()) {
+                        notify(&format!("Couldn't open the settings file: {e}"));
+                    }
+                }
+                s if s.starts_with("size:") => {
+                    let h = s["size:".len()..].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0);
+                    if let (Some(w), Some(h)) = (settings_win.as_mut(), h) {
+                        w.place(h);
+                    }
+                }
+                s if s.starts_with("save:") && !saving => match save_settings(&q, &s["save:".len()..]) {
+                    Ok(()) => {
+                        saving = true;
+                        action = Some("restart".into());
+                    }
+                    Err(e) => {
+                        if let Some(w) = &settings_win {
+                            let _ = w.view.evaluate_script(&format!("saved({})", serde_json::json!({ "ok": false, "error": e })));
+                        }
+                    }
+                },
+                _ => {}
+            },
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
+                // The page asks first if there are unsaved changes, then says "close".
+                if let Some(s) = settings_win.as_ref().filter(|s| s.window.id() == window_id) {
+                    let _ = s.view.evaluate_script("requestClose()");
+                }
             }
             Event::UserEvent(Ev::PanelGone) => {
                 if panel_win.as_ref().is_some_and(|w| w.leaving) {
@@ -674,9 +811,17 @@ fn main() {
                     leave(w, &proxy);
                 }
             }
-            Event::UserEvent(Ev::Done) => busy = None,
+            Event::UserEvent(Ev::Done(error)) => {
+                busy = None;
+                if std::mem::take(&mut saving)
+                    && let Some(w) = &settings_win
+                {
+                    let state = settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default());
+                    let _ = w.view.evaluate_script(&format!("saved({})", serde_json::json!({ "ok": true, "error": error, "state": state })));
+                }
+            }
             Event::UserEvent(Ev::Menu(e)) => {
-                let named = [(&panel_i, "panel"), (&open_i, "open"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
+                let named = [(&panel_i, "panel"), (&open_i, "open"), (&settings_i, "settings"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
                 action = named.iter().find(|(i, _)| i.id() == &e.id).map(|(_, a)| a.to_string());
             }
             Event::UserEvent(Ev::Quit) => *control_flow = ControlFlow::Exit,
@@ -709,12 +854,29 @@ fn main() {
                 }
                 let (q, poke, proxy) = (q.clone(), poke.clone(), proxy.clone());
                 std::thread::spawn(move || {
-                    if let Err(e) = if start { autostart::start(&q) } else { autostart::restart(&q) } {
-                        notify(&e);
+                    let error = (if start { autostart::start(&q) } else { autostart::restart(&q) }).err();
+                    if let Some(e) = &error {
+                        notify(e);
                     }
-                    let _ = proxy.send_event(Ev::Done);
+                    let _ = proxy.send_event(Ev::Done(error));
                     let _ = poke.send(());
                 });
+            }
+            "settings" => {
+                if let Some(w) = panel_win.as_mut() {
+                    leave(w, &proxy);
+                }
+                match &settings_win {
+                    Some(s) => s.window.set_focus(),
+                    None => {
+                        // On the panel's screen; from the menu, the main one.
+                        let monitor = panel_win.as_ref().map(|w| w.monitor).or_else(|| monitor_at(target, (0.0, 0.0), false).map(|(m, _)| m));
+                        match monitor.ok_or_else(|| "no screen found".to_string()).and_then(|m| open_settings(target, m, &proxy)) {
+                            Ok(s) => settings_win = Some(s),
+                            Err(e) => notify(&format!("Couldn't open the settings: {e}")),
+                        }
+                    }
+                }
             }
             "log" => {
                 let log = q.logs.join("api.log");
@@ -951,6 +1113,16 @@ mod tests {
         assert_eq!(panel_origin(r(1925.0, 2.0, 24.0, 24.0), (320.0, 400.0), r(1920.0, 0.0, 1920.0, 1080.0)), (1928.0, 32.0, false));
         // A screen above the main one (negative y).
         assert_eq!(panel_origin(r(600.0, -1080.0, 24.0, 24.0), (320.0, 400.0), r(0.0, -1080.0, 1920.0, 1080.0)), (304.0, -1050.0, false));
+    }
+
+    #[test]
+    fn settings_window_centred_and_kept_on_screen() {
+        // A 1512×982 MacBook screen: a 640 px page fits, centred.
+        assert_eq!(settings_frame(640.0, r(0.0, 0.0, 1512.0, 982.0)), (516.0, 171.0, 640.0));
+        // A short screen: capped 80 px under its height (the page scrolls), 40 px from the top.
+        assert_eq!(settings_frame(900.0, r(0.0, 0.0, 1280.0, 720.0)), (400.0, 40.0, 640.0));
+        // A second screen to the right.
+        assert_eq!(settings_frame(640.0, r(1512.0, 0.0, 1920.0, 1080.0)), (2232.0, 220.0, 640.0));
     }
 
     #[test]

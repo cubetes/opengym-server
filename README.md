@@ -65,6 +65,12 @@ backup, and phone access. Its buttons open openGym, restart or start the server,
 Right-click the icon for the same as a menu. On Linux the icon only has the menu; its first item,
 **Open panel…**, opens the panel.
 
+The gear in the panel (or **Settings…** in the menu) opens the settings: the server's name, who can
+make an account and how people sign in, what admins can see, and the activity log. **Open** next to
+Admin dashboard goes to openGym's own admin page, for people, roles and invite codes. Saving restarts
+openGym. Every other option is in the settings file (**Edit settings file…**); openGym's README lists
+them.
+
 The command line does the same and more:
 
 ```

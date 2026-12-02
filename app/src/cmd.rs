@@ -55,6 +55,22 @@ pub fn open_url(url: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Opens a file in the system's text editor (`.env` has no app of its own).
+pub fn open_text(file: &Path) -> io::Result<()> {
+    let mut c = if cfg!(target_os = "macos") {
+        let mut c = Command::new("open");
+        c.arg("-t");
+        c
+    } else if cfg!(windows) {
+        Command::new("notepad")
+    } else {
+        Command::new("xdg-open")
+    };
+    let mut child = c.arg(file).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    thread::spawn(move || child.wait());
+    Ok(())
+}
+
 /// Starts a program that outlives us, its output appended to `log`; returns its pid.
 pub fn spawn_detached(program: &Path, args: &[&str], log: &Path) -> io::Result<u32> {
     let out = OpenOptions::new().create(true).append(true).open(log)?;

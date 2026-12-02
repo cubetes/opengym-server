@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>openGym Server Settings</title>
+<!-- The settings window. The tray calls render({values, address}) with what openGym uses now, saved(result)
+     after a save, and requestClose() for the window's close button. The page answers through
+     window.ipc.postMessage: ready, size:<px>, save:<changes as JSON>, admin, file, close.
+     The tray checks every value again before it writes (settings.rs FORM). -->
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #f2f2f5; --card: #ffffff; --edge: rgba(0, 0, 0, .10); --line: rgba(0, 0, 0, .08);
+  --fg: #1d1d1f; --fg2: #5c5c63;
+  --field: #ffffff; --field-edge: rgba(0, 0, 0, .22);
+  --btn: rgba(0, 0, 0, .06); --btn-hover: rgba(0, 0, 0, .10); --main-edge: rgba(0, 0, 0, .14);
+  --focus: #3f6212; --lime: #a3e635; --on-lime: #0c0e12;
+  --on: #3f6212; --off: #8e8e93; --knob: #ffffff;
+  --ok: #3f6212; --bad: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1c1c1f; --card: #2a2a2e; --edge: rgba(255, 255, 255, .10); --line: rgba(255, 255, 255, .08);
+    --fg: #f5f5f7; --fg2: #b0b0b7;
+    --field: #1c1c1f; --field-edge: rgba(255, 255, 255, .24);
+    --btn: rgba(255, 255, 255, .10); --btn-hover: rgba(255, 255, 255, .15); --main-edge: transparent;
+    --focus: #a3e635; --on: #a3e635; --off: #77777e; --knob: #f5f5f7;
+    --ok: #a3e635; --bad: #ff8f85;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--bg); }
+body {
+  font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", Cantarell, Ubuntu, system-ui, sans-serif;
+  color: var(--fg); -webkit-font-smoothing: antialiased; cursor: default;
+}
+main { display: flex; flex-direction: column; }
+/* No heading: the window's title says Settings. */
+.content { padding: 14px 20px 4px; }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+section { display: flex; flex-direction: column; gap: 6px; }
+h2 { margin: 0 0 0 12px; font-size: 12px; font-weight: 600; color: var(--fg2); }
+.group { background: var(--card); border: .5px solid var(--edge); border-radius: 10px; }
+.row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; min-height: 40px; }
+.row + .row { border-top: .5px solid var(--line); }
+.text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.text label, .text .label { font-weight: 500; }
+.help { margin: 0; font-size: 12px; color: var(--fg2); text-wrap: pretty; }
+.error { margin: 0; font-size: 12px; color: var(--bad); font-weight: 500; }
+.error:empty { display: none; }
+.value { font-weight: 500; user-select: text; -webkit-user-select: text; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 230px; }
+/* A switched-off log makes its two details moot: they dim and can't be changed. */
+.row.moot { opacity: .45; }
+
+input[type=text], select {
+  font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--field-edge); border-radius: 6px;
+  height: 28px; padding: 0 8px; flex-shrink: 0;
+}
+input[type=text] { width: 180px; }
+input.days { width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
+.unit { color: var(--fg2); margin-left: -6px; }
+select { padding-right: 4px; }
+input[aria-invalid=true] { border-color: var(--bad); }
+
+/* Switch: the knob's side and the track's colour both say on or off. */
+input[type=checkbox] {
+  appearance: none; -webkit-appearance: none; margin: 0; flex-shrink: 0; position: relative; cursor: pointer;
+  width: 38px; height: 22px; border-radius: 11px; background: var(--off); transition: background-color 160ms ease;
+}
+input[type=checkbox]::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--knob); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform 160ms ease;
+}
+input[type=checkbox]:checked { background: var(--on); }
+input[type=checkbox]:checked::after { transform: translateX(16px); }
+input:disabled, select:disabled { cursor: default; }
+
+button { font: inherit; color: var(--fg); border: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
+.main { height: 30px; padding: 0 14px; border-radius: 8px; background: var(--lime); color: var(--on-lime); border: 1px solid var(--main-edge); font-weight: 700; }
+.second, .small { height: 30px; padding: 0 12px; border-radius: 8px; background: var(--btn); font-weight: 600; }
+.small { height: 26px; padding: 0 10px; font-size: 12px; flex-shrink: 0; }
+.quiet { height: 30px; padding: 0 6px; background: transparent; color: var(--fg2); border-radius: 6px; }
+.quiet:hover { color: var(--fg); }
+.main, .second, .small { transition: transform 120ms ease, background-color 120ms ease, filter 120ms ease, opacity 120ms ease; }
+.second:hover, .small:hover { background: var(--btn-hover); }
+.main:hover { filter: brightness(1.04); }
+.main:active, .second:active, .small:active { transform: scale(.97); transition-duration: 80ms; }
+button:disabled { cursor: default; opacity: .4; transform: none; filter: none; }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+
+/* The footer stays in view; it swaps its buttons for a question in place, as the panel's Restart does. */
+footer {
+  position: sticky; bottom: 0; background: var(--bg); border-top: .5px solid var(--line);
+  padding: 10px 20px 14px; display: flex; flex-direction: column; gap: 8px; margin-top: 10px;
+}
+.bar { display: flex; align-items: center; gap: 8px; }
+.bar .spacer { flex: 1; }
+.bar p { margin: 0; flex: 1; color: var(--fg2); }
+.confirm, .discard { display: none; }
+html.confirming .choose, html.discarding .choose { display: none; }
+html.confirming .confirm, html.discarding .discard { display: flex; animation: swap 160ms ease-out; }
+@keyframes swap { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+#status { margin: 0; display: flex; align-items: center; gap: 6px; font-weight: 500; min-height: 18px; }
+#status:empty { display: none; }
+#status.ok { color: var(--ok); }
+#status.bad { color: var(--bad); }
+#status.busy { color: var(--fg2); }
+/* Saving: a short arc turns until openGym answers again (an indicator, not a move that ends). */
+.spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 700ms linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+@media (prefers-reduced-motion: reduce) {
+  html.confirming .confirm, html.discarding .discard { animation: fade 120ms ease-out; }
+  @keyframes fade { from { opacity: 0; } }
+  input[type=checkbox], input[type=checkbox]::after, .main, .second, .small { transition-duration: 0ms; }
+  .main:active, .second:active, .small:active { transform: none; }
+  .spinner { animation: none; border-right-color: currentColor; opacity: .5; }
+}
+</style>
+</head>
+<body>
+<main id="page">
+  <form class="content" id="form" novalidate autocomplete="off">
+    <fieldset id="fields">
+      <section aria-labelledby="h-server">
+        <h2 id="h-server">Server</h2>
+        <div class="group">
+          <div class="row">
+            <div class="text">
+              <label for="RP_NAME">Name</label>
+              <p class="help" id="RP_NAME-help">Shown when someone saves a passkey.</p>
+              <p class="error" id="RP_NAME-error"></p>
+            </div>
+            <input type="text" id="RP_NAME" maxlength="40" spellcheck="false" aria-describedby="RP_NAME-help RP_NAME-error">
+          </div>
+          <div class="row">
+            <div class="text">
+              <span class="label">Address</span>
+              <p class="help">Set by phone access. Passkeys are tied to it.</p>
+            </div>
+            <span class="value" id="address"></span>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-accounts">
+        <h2 id="h-accounts">Accounts</h2>
+        <div class="group">
+          <div class="row">
+            <div class="text">
+              <label for="INVITE_ONLY">Invite code to join</label>
+              <p class="help" id="INVITE_ONLY-help">New accounts need a code. Make codes in the admin dashboard.</p>
+            </div>
+            <input type="checkbox" role="switch" id="INVITE_ONLY" aria-describedby="INVITE_ONLY-help">
+          </div>
+          <div class="row">
+            <div class="text">
+              <label for="ALLOW_GUEST">Use without an account</label>
+              <p class="help" id="ALLOW_GUEST-help">Offers “Continue without account”. Workouts then stay in that browser.</p>
+            </div>
+            <input type="checkbox" role="switch" id="ALLOW_GUEST" aria-describedby="ALLOW_GUEST-help">
+          </div>
+          <div class="row">
+            <div class="text">
+              <label for="PASSWORD_LOGIN">Password sign-in</label>
+              <p class="help" id="PASSWORD_LOGIN-help">Name and password next to passkeys, for accounts that set one.</p>
+            </div>
+            <input type="checkbox" role="switch" id="PASSWORD_LOGIN" aria-describedby="PASSWORD_LOGIN-help">
+          </div>
+          <div class="row">
+            <div class="text">
+              <label for="SESSION_DAYS">Stay signed in for</label>
+              <p class="help" id="SESSION_DAYS-help">Applies to new sign-ins.</p>
+              <p class="error" id="SESSION_DAYS-error"></p>
+            </div>
+            <input type="text" class="days" id="SESSION_DAYS" inputmode="numeric" maxlength="4" aria-describedby="SESSION_DAYS-help SESSION_DAYS-error">
+            <span class="unit" aria-hidden="true">days</span>
+          </div>
+        </div>
+      </section>
+
+      <section aria-labelledby="h-admin">
+        <h2 id="h-admin">Admin</h2>
+        <div class="group">
+          <div class="row">
+            <div class="text">
+              <span class="label">Admin dashboard</span>
+              <p class="help">People, roles, invite codes and the activity log.</p>
+            </div>
+            <button type="button" class="small" data-action="admin">Open</button>
+          </div>
+          <div class="row">
+            <div class="text">
+              <label for="ADMIN_DATA_VIEW">Admins see workouts</label>
+              <p class="help" id="ADMIN_DATA_VIEW-help">Off: admins see counts only. On: each look is recorded and the person can see it.</p>
+            </div>
+            <input type="checkbox" role="switch" id="ADMIN_DATA_VIEW" aria-describedby="ADMIN_DATA_VIEW-help">
+          </div>
+          <div class="row">
+            <div class="text">
+              <label for="AUDIT_LOG">Activity log</label>
+              <p class="help" id="AUDIT_LOG-help">Records sign-ins and admin actions.</p>
+            </div>
+            <input type="checkbox" role="switch" id="AUDIT_LOG" aria-describedby="AUDIT_LOG-help">
+          </div>
+          <div class="row" data-needs="AUDIT_LOG">
+            <div class="text">
+              <label for="AUDIT_DAYS">Keep the log for</label>
+              <p class="help" id="AUDIT_DAYS-help">0 keeps events until the log is full.</p>
+              <p class="error" id="AUDIT_DAYS-error"></p>
+            </div>
+            <input type="text" class="days" id="AUDIT_DAYS" inputmode="numeric" maxlength="4" aria-describedby="AUDIT_DAYS-help AUDIT_DAYS-error">
+            <span class="unit" aria-hidden="true">days</span>
+          </div>
+          <div class="row" data-needs="AUDIT_LOG">
+            <div class="text">
+              <label for="AUDIT_IP">Record where people sign in from</label>
+              <p class="help" id="AUDIT_IP-help">A full address can identify someone.</p>
+            </div>
+            <select id="AUDIT_IP" aria-describedby="AUDIT_IP-help">
+              <option value="off">No</option>
+              <option value="net">Network only</option>
+              <option value="full">Full address</option>
+            </select>
+          </div>
+        </div>
+      </section>
+    </fieldset>
+  </form>
+
+  <footer>
+    <p id="status" role="status" aria-live="polite"></p>
+    <div class="bar choose">
+      <button type="button" class="quiet" data-action="file">Edit settings file…</button>
+      <span class="spacer"></span>
+      <button type="button" class="second" id="close">Close</button>
+      <button type="submit" class="main" id="save" form="form" disabled>Save…</button>
+    </div>
+    <div class="bar confirm">
+      <p id="ask-save">Restart openGym to apply? It can't be reached for a few seconds.</p>
+      <button type="button" class="second" id="back" aria-describedby="ask-save">Back</button>
+      <button type="button" class="main" id="save-now" aria-describedby="ask-save">Save and restart</button>
+    </div>
+    <div class="bar discard">
+      <p id="ask-discard">Discard your changes?</p>
+      <button type="button" class="second" id="keep" aria-describedby="ask-discard">Keep editing</button>
+      <button type="button" class="main" id="discard" aria-describedby="ask-discard">Discard</button>
+    </div>
+  </footer>
+</main>
+<script>
+'use strict'
+// The same keys and limits as settings.rs FORM; the tray checks them again.
+const KEYS = ['RP_NAME', 'INVITE_ONLY', 'ALLOW_GUEST', 'PASSWORD_LOGIN', 'SESSION_DAYS', 'ADMIN_DATA_VIEW', 'AUDIT_LOG', 'AUDIT_DAYS', 'AUDIT_IP']
+const DAYS = { SESSION_DAYS: [1, 3650], AUDIT_DAYS: [0, 3650] }
+const $ = (id) => document.getElementById(id)
+const root = document.documentElement
+const send = (m) => { try { window.ipc.postMessage(m) } catch (_) { /* preview in a browser */ } }
+let base = null
+let saving = false
+
+function read(k) {
+  const el = $(k)
+  if (el.type === 'checkbox') return el.checked
+  if (k in DAYS) return /^\d+$/.test(el.value.trim()) ? Number(el.value.trim()) : el.value.trim()
+  return el.value.trim()
+}
+
+function write(k, v) {
+  const el = $(k)
+  if (el.type === 'checkbox') el.checked = !!v
+  else el.value = String(v)
+}
+
+// What's wrong with a value, in words; '' when it's fine.
+function problem(k, v) {
+  if (k === 'RP_NAME') {
+    if (!v) return 'Enter a name.'
+    if ([...v].length > 40) return 'Use 40 characters or fewer.'
+    if (/["`\\]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return 'Leave out ", ` and \\.'
+    if (/^'|'$/.test(v)) return "Don't start or end with '."
+  }
+  if (k in DAYS) {
+    const [lo, hi] = DAYS[k]
+    if (typeof v !== 'number' || v < lo || v > hi) return `Enter a whole number from ${lo} to ${hi}.`
+  }
+  return ''
+}
+
+// As text, so a hand-written 1.5 in the file still reads as unchanged.
+const same = (k) => String(read(k)) === String(base[k])
+
+function changes() {
+  const c = {}
+  for (const k of KEYS) if (!same(k)) c[k] = read(k)
+  return c
+}
+
+// Shows a field's problem beside it, once its value differs from the saved one.
+function check(k) {
+  const err = $(k + '-error')
+  if (!err) return ''
+  const p = same(k) ? '' : problem(k, read(k))
+  if (err.textContent !== p) err.textContent = p
+  $(k).setAttribute('aria-invalid', p ? 'true' : 'false')
+  return p
+}
+
+function update() {
+  if (!base) return
+  const bad = KEYS.map(check).some(Boolean)
+  $('save').disabled = saving || bad || Object.keys(changes()).length === 0
+  const log = $('AUDIT_LOG').checked
+  document.querySelectorAll('[data-needs=AUDIT_LOG]').forEach((row) => {
+    row.classList.toggle('moot', !log)
+    row.querySelectorAll('input, select').forEach((el) => { el.disabled = !log })
+  })
+}
+
+function status(text, kind) {
+  const s = $('status')
+  s.className = kind || ''
+  s.replaceChildren()
+  if (kind === 'busy') { const sp = document.createElement('span'); sp.className = 'spinner'; sp.setAttribute('aria-hidden', 'true'); s.append(sp) }
+  if (text) s.append(document.createTextNode(text))
+  size()
+}
+
+function mode(m) {
+  root.classList.toggle('confirming', m === 'confirm')
+  root.classList.toggle('discarding', m === 'discard')
+  size()
+}
+
+// The window takes the page's height (the tray caps it at the screen; past that the page scrolls).
+// Not before the first render: the window stays hidden until it has values to show. Only when it changed.
+let sent = 0
+function size() { const h = Math.ceil($('page').offsetHeight); if (base && h !== sent) { sent = h; send('size:' + h) } }
+
+// Draws what openGym uses now; it becomes the baseline changes are measured from.
+window.render = function (s) {
+  const first = !base
+  base = s.values
+  for (const k of KEYS) write(k, base[k])
+  // Without https://, as the panel shows it; the whole address on hover.
+  $('address').textContent = s.address.replace(/^https?:\/\//, '').replace(/\/$/, '')
+  $('address').title = s.address
+  update()
+  if (first) size()
+}
+
+function keep() { mode(null); $('close').focus() }
+
+// After a save: `ok` = the file was written (then `state` is what it holds now); `error` = what failed.
+window.saved = function (r) {
+  saving = false
+  $('fields').disabled = false
+  root.classList.remove('saving')
+  if (r.ok && r.state) window.render(r.state)
+  update()
+  if (r.error) status(r.ok ? `Saved, but openGym didn't restart: ${r.error}` : `Not saved: ${r.error}`, 'bad')
+  else status('Saved. openGym restarted.', 'ok')
+  $(r.ok ? 'close' : 'save').focus()
+}
+
+// Esc, Close, Cmd+W or the window's close button: changes are never dropped without asking.
+window.requestClose = function () {
+  if (root.classList.contains('confirming')) return back()
+  if (root.classList.contains('discarding')) return keep()
+  if (saving || !base || Object.keys(changes()).length === 0) return send('close')
+  mode('discard')
+  $('keep').focus()
+}
+
+function back() { mode(null); $('save').focus() }
+
+$('form').addEventListener('submit', (e) => {
+  e.preventDefault()
+  if ($('save').disabled) return
+  mode('confirm')
+  $('save-now').focus()
+})
+$('save-now').addEventListener('click', () => {
+  const c = changes()
+  saving = true
+  mode(null)
+  $('fields').disabled = true
+  $('save').disabled = true
+  status('Saving and restarting openGym…', 'busy')
+  send('save:' + JSON.stringify(c))
+})
+$('back').addEventListener('click', back)
+$('close').addEventListener('click', () => window.requestClose())
+$('keep').addEventListener('click', keep)
+$('discard').addEventListener('click', () => send('close'))
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-action]')
+  if (b && ['admin', 'file'].includes(b.dataset.action)) send(b.dataset.action)
+})
+$('form').addEventListener('input', () => { if (!saving) status(''); update() })
+$('form').addEventListener('change', update)
+
+document.addEventListener('keydown', (e) => {
+  // A held Enter must not answer the question it just opened.
+  if (e.key === 'Enter' && e.repeat) return e.preventDefault()
+  if (e.key === 'Escape') { e.preventDefault(); window.requestClose() }
+})
+
+new ResizeObserver(size).observe($('page'))
+
+if (location.hash !== '#demo') document.addEventListener('DOMContentLoaded', () => send('ready'))
+
+// settings.html#demo in a browser: a filled-in form, to look at the design.
+if (location.hash === '#demo') {
+  window.render({
+    address: 'https://your-mac.tail1234.ts.net',
+    values: { RP_NAME: 'openGym', INVITE_ONLY: true, ALLOW_GUEST: false, PASSWORD_LOGIN: false, SESSION_DAYS: 90, ADMIN_DATA_VIEW: false, AUDIT_LOG: true, AUDIT_DAYS: 90, AUDIT_IP: 'off' },
+  })
+}
+</script>
+</body>
+</html>

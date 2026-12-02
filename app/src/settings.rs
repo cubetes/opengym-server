@@ -77,6 +77,105 @@ pub fn https_origin(host: &str, port: u16) -> String {
     if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") }
 }
 
+/// How openGym 1.4.5 reads an option the settings window changes (api/server.js).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// On only for 1, true, yes or on.
+    Switch,
+    /// Off only for 0, false, no or off.
+    SwitchOnByDefault,
+    /// Days, `min..=max` when saved. openGym uses `unset` for an empty value, `bad` for 0 or a non-number.
+    Days { min: u32, max: u32, unset: u32, bad: u32 },
+    /// Text up to `max` characters; `unset` when empty.
+    Text { max: usize, unset: &'static str },
+    /// off, net or full.
+    Addresses,
+}
+
+/// The options the settings window shows, in its order.
+pub const FORM: &[(&str, Kind)] = &[
+    ("RP_NAME", Kind::Text { max: 40, unset: "openGym" }),
+    ("INVITE_ONLY", Kind::Switch),
+    ("ALLOW_GUEST", Kind::SwitchOnByDefault),
+    ("PASSWORD_LOGIN", Kind::Switch),
+    ("SESSION_DAYS", Kind::Days { min: 1, max: 3650, unset: 90, bad: 90 }),
+    ("ADMIN_DATA_VIEW", Kind::Switch),
+    ("AUDIT_LOG", Kind::SwitchOnByDefault),
+    ("AUDIT_DAYS", Kind::Days { min: 0, max: 3650, unset: 90, bad: 0 }),
+    ("AUDIT_IP", Kind::Addresses),
+];
+
+fn is_word(v: &str, words: &[&str]) -> bool {
+    words.iter().any(|w| v.eq_ignore_ascii_case(w))
+}
+
+/// The value openGym uses for `kind`, given the .env text (`None` = not set).
+fn in_force(raw: Option<&str>, kind: Kind) -> serde_json::Value {
+    use serde_json::json;
+    let v = raw.unwrap_or("");
+    match kind {
+        Kind::Switch => json!(is_word(v, &["1", "true", "yes", "on"])),
+        Kind::SwitchOnByDefault => json!(!is_word(v, &["0", "false", "no", "off"])),
+        Kind::Days { min, bad, .. } if !v.is_empty() => {
+            // JavaScript's `+(v) || bad`: 0 and non-numbers fall back; then at least `min`.
+            let n = v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n != 0.0).unwrap_or(bad as f64);
+            let n = n.max(min as f64);
+            if n.fract() == 0.0 { json!(n as u64) } else { json!(n) }
+        }
+        Kind::Days { unset, .. } => json!(unset),
+        Kind::Text { unset, .. } => json!(if v.is_empty() { unset } else { v }),
+        Kind::Addresses if v.eq_ignore_ascii_case("full") => json!("full"),
+        Kind::Addresses => json!(if is_word(v, &["1", "true", "yes", "on", "net"]) { "net" } else { "off" }),
+    }
+}
+
+/// What the settings window draws: each option as openGym uses it now, and the address.
+pub fn form_state(env: &str) -> serde_json::Value {
+    let values: serde_json::Map<String, serde_json::Value> = FORM.iter().map(|(k, kind)| (k.to_string(), in_force(env_value(env, k).as_deref(), *kind))).collect();
+    serde_json::json!({ "values": values, "address": address(env) })
+}
+
+/// One changed value from the settings page, checked, as it goes in .env.
+fn env_text(key: &str, kind: Kind, v: &serde_json::Value) -> Result<String, String> {
+    let bad = || Err(format!("{key} can't be set to {v}."));
+    match kind {
+        Kind::Switch | Kind::SwitchOnByDefault => v.as_bool().map_or_else(bad, |on| Ok(if on { "1" } else { "0" }.into())),
+        Kind::Days { min, max, .. } => match v.as_u64() {
+            Some(n) if (min as u64..=max as u64).contains(&n) => Ok(n.to_string()),
+            _ => Err(format!("{key} must be a whole number from {min} to {max}.")),
+        },
+        Kind::Text { max, .. } => {
+            let t = v.as_str().map(str::trim).unwrap_or_default();
+            let n = t.chars().count();
+            if n == 0 || n > max {
+                return Err(format!("{key} must be 1 to {max} characters."));
+            }
+            // These would change how the .env line is read (an apostrophe inside a name is fine).
+            if t.chars().any(|c| c.is_control() || matches!(c, '"' | '`' | '\\')) || t.starts_with('\'') || t.ends_with('\'') {
+                return Err(format!("{key} can't hold double quotes, backslashes or line breaks, or start or end with '."));
+            }
+            Ok(if t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) { t.into() } else { format!("\"{t}\"") })
+        }
+        Kind::Addresses => match v.as_str() {
+            Some(s @ ("off" | "net" | "full")) => Ok(s.into()),
+            _ => bad(),
+        },
+    }
+}
+
+/// The .env text with the settings page's changes (`{"KEY": value}`) in place; the other lines kept.
+/// Nothing changes if any value is unknown or out of range.
+pub fn apply_form(env: &str, changes: &str) -> Result<String, String> {
+    let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(changes).map_err(|_| "The settings page sent something unreadable.".to_string())?;
+    let mut pairs = Vec::new();
+    for (k, v) in &changes {
+        let (key, kind) = FORM.iter().find(|(f, _)| f == k).ok_or_else(|| format!("{k} isn't a setting this window changes."))?;
+        pairs.push((*key, env_text(key, *kind, v)?));
+    }
+    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    Ok(set_values(env, &pairs))
+}
+
 pub fn is_port_free(p: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], p));
     // std sets SO_REUSEADDR on Unix, so a bind alone may succeed beside a server on 0.0.0.0; a connect catches it.
@@ -204,6 +303,75 @@ mod tests {
         std::fs::write(&f, "PORT=4000\nX=1\n").unwrap();
         assert_eq!(choose_ports(&f).unwrap(), (4000, 8080));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn form_reads_values_as_opengym_does() {
+        let v = |env: &str| form_state(env)["values"].clone();
+        // Nothing set: openGym's own defaults.
+        let d = v("");
+        assert_eq!(d["RP_NAME"], "openGym");
+        assert_eq!((d["INVITE_ONLY"].as_bool(), d["ALLOW_GUEST"].as_bool(), d["PASSWORD_LOGIN"].as_bool()), (Some(false), Some(true), Some(false)));
+        assert_eq!((d["ADMIN_DATA_VIEW"].as_bool(), d["AUDIT_LOG"].as_bool()), (Some(false), Some(true)));
+        assert_eq!((d["SESSION_DAYS"].as_u64(), d["AUDIT_DAYS"].as_u64(), d["AUDIT_IP"].as_str()), (Some(90), Some(90), Some("off")));
+        assert_eq!(form_state("ORIGIN=https://m.ts.net\n")["address"], "https://m.ts.net");
+        // The words openGym accepts, any case; anything else is the default.
+        let e = v("INVITE_ONLY=Yes\nALLOW_GUEST=OFF\nPASSWORD_LOGIN=2\nAUDIT_LOG=no\nRP_NAME=\"Home gym\"\nAUDIT_IP=TRUE\n");
+        assert_eq!((e["INVITE_ONLY"].as_bool(), e["ALLOW_GUEST"].as_bool(), e["PASSWORD_LOGIN"].as_bool(), e["AUDIT_LOG"].as_bool()), (Some(true), Some(false), Some(false), Some(false)));
+        assert_eq!((e["RP_NAME"].as_str(), e["AUDIT_IP"].as_str()), (Some("Home gym"), Some("net")));
+        assert_eq!(v("AUDIT_IP=Full")["AUDIT_IP"], "full");
+        assert_eq!(v("AUDIT_IP=everything")["AUDIT_IP"], "off");
+        // Days: 0 or not a number falls back (90 for sign-ins, 0 for the log); never under the minimum.
+        let days = |env: &str| (v(env)["SESSION_DAYS"].clone(), v(env)["AUDIT_DAYS"].clone());
+        assert_eq!(days("SESSION_DAYS=30\nAUDIT_DAYS=7"), (30.into(), 7.into()));
+        assert_eq!(days("SESSION_DAYS=0\nAUDIT_DAYS=0"), (90.into(), 0.into()));
+        assert_eq!(days("SESSION_DAYS=abc\nAUDIT_DAYS=abc"), (90.into(), 0.into()));
+        assert_eq!(days("SESSION_DAYS=-5\nAUDIT_DAYS=-5"), (1.into(), 0.into()));
+        assert_eq!(days("SESSION_DAYS=1.5\nAUDIT_DAYS="), (serde_json::json!(1.5), 90.into()));
+    }
+
+    #[test]
+    fn form_changes_only_its_keys() {
+        let env = "# mine\nRP_ID=m.ts.net\nINVITE_ONLY=1\nPORT=3000\n";
+        let out = apply_form(env, r#"{"INVITE_ONLY": false, "SESSION_DAYS": 30, "RP_NAME": "José's gym #1", "AUDIT_IP": "net"}"#).unwrap();
+        assert_eq!(out, "# mine\nRP_ID=m.ts.net\nINVITE_ONLY=0\nPORT=3000\nAUDIT_IP=net\nRP_NAME=\"José's gym #1\"\nSESSION_DAYS=30\n");
+        // Read back, it is what was saved.
+        let back = form_state(&out)["values"].clone();
+        assert_eq!((back["RP_NAME"].as_str(), back["INVITE_ONLY"].as_bool(), back["SESSION_DAYS"].as_u64()), (Some("José's gym #1"), Some(false), Some(30)));
+        // A plain name is written bare; surrounding spaces go.
+        assert_eq!(apply_form("", r#"{"RP_NAME": "  my-gym.2 "}"#).unwrap(), "RP_NAME=my-gym.2\n");
+        assert_eq!(apply_form("", r#"{"ALLOW_GUEST": true, "AUDIT_DAYS": 0}"#).unwrap(), "ALLOW_GUEST=1\nAUDIT_DAYS=0\n");
+        assert_eq!(apply_form(env, "{}").unwrap(), env);
+    }
+
+    #[test]
+    fn form_refuses_bad_values() {
+        for bad in [
+            r#"{"ORIGIN": "https://evil"}"#,
+            r#"{"PORT": 1}"#,
+            r#"{"INVITE_ONLY": "1"}"#,
+            r#"{"SESSION_DAYS": 0}"#,
+            r#"{"SESSION_DAYS": 3651}"#,
+            r#"{"SESSION_DAYS": 1.5}"#,
+            r#"{"AUDIT_DAYS": -1}"#,
+            r#"{"AUDIT_IP": "all"}"#,
+            r#"{"RP_NAME": ""}"#,
+            r#"{"RP_NAME": "   "}"#,
+            r#"{"RP_NAME": "a\nORIGIN=https://evil"}"#,
+            r#"{"RP_NAME": "say \"hi\""}"#,
+            r#"{"RP_NAME": "back\\slash"}"#,
+            r#"{"RP_NAME": "'quoted'"}"#,
+            r#"{"RP_NAME": "12345678901234567890123456789012345678901"}"#,
+            r#"{"RP_NAME": 5}"#,
+            "not json",
+            "[]",
+        ] {
+            assert!(apply_form("X=1\n", bad).is_err(), "accepted {bad}");
+        }
+        // One bad value stops the lot.
+        assert!(apply_form("X=1\n", r#"{"INVITE_ONLY": true, "SESSION_DAYS": 0}"#).is_err());
+        // 40 characters, not bytes.
+        assert!(apply_form("", &format!(r#"{{"RP_NAME": "{}"}}"#, "é".repeat(40))).is_ok());
     }
 
     #[test]

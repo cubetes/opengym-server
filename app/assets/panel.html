@@ -59,7 +59,9 @@ html.leaving .panel { opacity: 0; transition: opacity 120ms ease-out; }
 
 /* Status band. */
 .band { display: flex; align-items: center; gap: 12px; padding: 12px; border-radius: 10px; background: var(--band); }
-.band-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+/* Room on the right for the gear, which sits over the band's corner. */
+.band-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-right: 28px; }
+.gear { position: absolute; top: 14px; right: 14px; z-index: 1; width: 28px; height: 28px; border-radius: 7px; background: transparent; color: var(--fg2); }
 .title { font-size: 18px; font-weight: 700; letter-spacing: -.015em; color: var(--ink); }
 .sub { font-size: 12px; color: var(--fg2); text-wrap: pretty; }
 .mark { flex-shrink: 0; width: 34px; height: 34px; overflow: visible; color: var(--ink); }
@@ -114,8 +116,10 @@ button:focus-visible { outline: none; }
 .foot { display: flex; justify-content: space-between; padding: 2px 4px 0; border-top: .5px solid var(--line); }
 .quiet { height: 28px; padding: 0 6px; background: transparent; color: var(--fg2); font-size: 12px; border-radius: 6px; }
 /* Pressable: lifts under the pointer, squashes when pressed. */
-.main, .second, .small { transition: transform 120ms ease, background-color 120ms ease, filter 120ms ease; }
+.main, .second, .small, .gear { transition: transform 120ms ease, background-color 120ms ease, filter 120ms ease; }
 .second:hover, .small:hover { background: var(--btn-hover); transform: translateY(-1px); }
+.gear:hover { background: var(--btn); color: var(--fg); }
+.gear:active { transform: scale(.92); transition-duration: 80ms; }
 .main:hover { filter: brightness(1.04); transform: translateY(-1px); }
 .quiet:hover { color: var(--fg); }
 .main:active, .second:active, .small:active { transform: scale(.97); transition-duration: 80ms; }
@@ -137,13 +141,21 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
   html.live.recovered .mark .check { transition-duration: 120ms; }
   .swap, .facts .glow, html.confirming .confirm { animation: fade 120ms ease-out; }
   .mark .ripple.go, html.restarting .mark .spin { animation: none; }
-  .main, .second, .small, html.kbd.live .focus-ring { transition: none; }
+  .main, .second, .small, .gear, html.kbd.live .focus-ring { transition: none; }
+  .gear:active { transform: none; }
   .main:hover, .second:hover, .small:hover, .main:active, .second:active, .small:active { transform: none; }
 }
 </style>
 </head>
 <body>
 <main class="panel" id="panel" aria-label="openGym Server">
+  <!-- Outside the band: a button inside its live region would be read out with every status change. -->
+  <button type="button" class="gear" data-action="settings" aria-label="Settings" title="Settings">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="3"></circle>
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+    </svg>
+  </button>
   <div class="band" role="status" aria-live="polite">
     <svg class="mark" viewBox="0 0 34 34" aria-hidden="true">
       <circle class="ripple" id="ripple" cx="17" cy="17" r="15"></circle>
@@ -180,7 +192,7 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
 </main>
 <script>
 'use strict'
-const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall']
+const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall', 'settings']
 const ICON = {
   sync: 'M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4',
   backup: 'M3 5h18v4H3zM5 9v10h14V9M10 13h4',
