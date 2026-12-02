@@ -77,7 +77,7 @@ pub fn https_origin(host: &str, port: u16) -> String {
     if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") }
 }
 
-/// How openGym 1.4.5 reads an option the settings window changes (api/server.js).
+/// How openGym 1.4.6 reads an option the settings window changes (api/server.js).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     /// On only for 1, true, yes or on.

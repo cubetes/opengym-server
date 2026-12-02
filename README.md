@@ -143,7 +143,7 @@ them gone.
 
 ## Building
 
-Mac: `build/build-macos.sh v1.4.5` makes `out/openGym-Server-<version>-<n>-macos-arm64.dmg`.
+Mac: `build/build-macos.sh v1.4.6` makes `out/openGym-Server-<version>-<n>-macos-arm64.dmg`.
 Needs Rust, Node 26 and Xcode's command line tools.
 
 All four packages (Mac, Windows, Linux x64 and arm64) are built and tested by
