@@ -144,7 +144,7 @@ fn stage_into(dir: &Path, r: &Release, key: &[u8]) -> Result<(), String> {
     unpack(&pkg, &into)?;
     let found = fs::read_to_string(staged_resources(&into, &r.target).join("build.txt")).unwrap_or_default();
     if found.trim() != r.build {
-        return Err(format!("The update's files aren't build {}, so they weren't used.", r.build));
+        return Err(format!("The update's files aren't {}, so they weren't used.", crate::status::build_label(&r.build)));
     }
     fs::remove_file(&pkg).map_err(saving)?;
     fs::write(dir.join("ready"), &r.build).map_err(saving)

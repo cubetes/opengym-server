@@ -1035,7 +1035,7 @@ mod tests {
             t,
             Texts {
                 status: "● openGym is running".into(),
-                version: "Version 1.4.5 · build 1 · Unofficial server".into(),
+                version: format!("Version {} · openGym 1.4.5 · Unofficial server", env!("CARGO_PKG_VERSION")),
                 activity: "Last sync 5 minutes ago · Last backup today".into(),
                 phone: "Turn on phone access…".into(),
                 update: None,

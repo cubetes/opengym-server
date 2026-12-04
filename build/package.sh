@@ -2,7 +2,7 @@
 # Builds the openGym Server package for one target, on that target's own OS (CI has a runner each),
 # from a folder made by prepare-server.sh.
 # Usage: build/package.sh macos-arm64|windows-x64|linux-x64|linux-arm64 <prepared> <build number>
-#   → out/openGym-Server-<version>-<n>-<target>.dmg (Mac) | .zip (Windows) | .tar.gz (Linux)
+#   → out/openGym-Server-<app version>-<n>-<target>.dmg (Mac) | .zip (Windows) | .tar.gz (Linux)
 set -eu
 usage() { echo "usage: build/package.sh macos-arm64|windows-x64|linux-x64|linux-arm64 <prepared folder> <build number>" >&2; exit 2; }
 [ $# -eq 3 ] || usage
@@ -28,6 +28,9 @@ step "Checking this repo, the build tools and the prepared server"
 HOST=$(rustc -vV | sed -n 's/^host: //p')
 [ "$HOST" = "$TRIPLE" ] || fail "build $TARGET on a $TRIPLE machine (this one is $HOST)."
 VERSION=$(cat "$PREP/VERSION") || fail "$PREP has no VERSION; make it with build/prepare-server.sh."
+# This app's own version (openGym's is VERSION): names the package, build.txt and the release.
+APP_VERSION=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' "$REPO/app/Cargo.toml" | head -1)
+[ -n "$APP_VERSION" ] || fail "couldn't read this app's version from app/Cargo.toml."
 [ -d "$PREP/server/api" ] && [ -d "$PREP/server/dist" ] || fail "$PREP isn't a prepared server folder."
 
 step "Downloading Node 26 for $TARGET and checking its fingerprint"
@@ -47,7 +50,7 @@ mkdir "$TMP/pkg"
 if [ "$TARGET" = macos-arm64 ]; then
     C="$TMP/pkg/$TOP/Contents" R="$TMP/pkg/$TOP/Contents/Resources" B="$TMP/pkg/$TOP/Contents/MacOS"
     mkdir -p "$R" "$B"
-    sed -e "s/>VERSION</>$VERSION</" -e "s/>BUILD</>$VERSION-$N</" "$REPO/build/Info.plist" > "$C/Info.plist"
+    sed -e "s/>VERSION</>$APP_VERSION</" -e "s/>BUILD</>$N</" "$REPO/build/Info.plist" > "$C/Info.plist"
     swift "$REPO/build/icon.swift" "$TMP/icon.png" || fail "couldn't draw the icon."
     mkdir "$TMP/AppIcon.iconset"
     for sz in 16 32 128 256 512; do
@@ -63,7 +66,7 @@ for b in $BINS; do cp "$REPO/app/target/release/$b$EXE" "$B/"; done
 cp -R "$PREP/server" "$R/server"
 cp "$REPO/server/web.mjs" "$REPO/server/bind-local.cjs" "$R/server/"
 cp "$PREP/media-source.txt" "$PREP/SOURCE.txt" "$PREP/LICENSE" "$PREP/NOTICE.md" "$R/"
-printf '%s-%s\n' "$VERSION" "$N" > "$R/build.txt"
+printf '%s-%s\n' "$APP_VERSION" "$N" > "$R/build.txt"
 if [ "$TARGET" = windows-x64 ]; then
     NODE="$R/node/node.exe"
     mkdir -p "$R/node" && cp "$NODE_DIR/node.exe" "$R/node/"
@@ -76,7 +79,7 @@ cp "$NODE_DIR/LICENSE" "$R/node/"
 NODE_VERSION=$("$NODE" --version) || fail "the packaged node doesn't start."
 case $NODE_VERSION in v26.*) ;; *) fail "the packaged node is $NODE_VERSION, not 26." ;; esac
 
-PKG="$REPO/out/openGym-Server-$VERSION-$N-$TARGET"
+PKG="$REPO/out/openGym-Server-$APP_VERSION-$N-$TARGET"
 mkdir -p "$REPO/out"
 if [ "$TARGET" = macos-arm64 ]; then
     step "Signing (ad hoc)"
@@ -109,6 +112,6 @@ else
     tar -czf "$PKG" -C "$TMP/pkg" "$TOP" || fail "couldn't make the archive."
 fi
 end_steps
-echo "✓ $PKG ($(du -h "$PKG" | cut -f1)), openGym $VERSION, Node $NODE_VERSION, total $(fmt $(($(date +%s) - T0)))"
+echo "✓ $PKG ($(du -h "$PKG" | cut -f1)), openGym Server $APP_VERSION, openGym $VERSION, Node $NODE_VERSION, total $(fmt $(($(date +%s) - T0)))"
 [ "$TARGET" = macos-arm64 ] && echo "  Signed ad hoc: users allow it once in System Settings › Privacy & Security."
 exit 0

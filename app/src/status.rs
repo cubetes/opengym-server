@@ -119,12 +119,14 @@ pub fn ago(then: u64, now: u64) -> String {
     }
 }
 
-/// "1.4.5 · build 7": openGym's version and which package of this app is installed.
+/// "2.0.0 · openGym 1.4.6": this app's version, then the openGym version it runs.
 pub fn version_label(s: &Status) -> String {
-    match s.build.as_deref().and_then(|b| b.rsplit_once('-')) {
-        Some((_, n)) => format!("{} · build {n}", s.version),
-        None => s.version.clone(),
-    }
+    format!("{} · openGym {}", env!("CARGO_PKG_VERSION"), s.version)
+}
+
+/// A build name ("2.0.1-27", as in build.txt and release tags) as "2.0.1 (build 27)".
+pub fn build_label(build: &str) -> String {
+    build.split_once('-').map_or(build.into(), |(v, n)| format!("{v} (build {n})"))
 }
 
 /// openGym's version in the app files.
@@ -283,13 +285,16 @@ mod tests {
     }
 
     #[test]
-    fn version_label_names_the_build() {
+    fn version_label_names_both_versions() {
         let p = temp("version-label");
         let mut s = read(&p);
-        (s.version, s.build) = ("1.4.5".into(), Some("1.4.5-7".into()));
-        assert_eq!(version_label(&s), "1.4.5 · build 7");
-        s.build = None; // run from source: no build.txt
-        assert_eq!(version_label(&s), "1.4.5");
+        (s.version, s.build) = ("1.4.5".into(), Some("2.0.0-7".into()));
+        let app = env!("CARGO_PKG_VERSION");
+        assert_eq!(version_label(&s), format!("{app} · openGym 1.4.5"));
+        s.build = None; // run from source: no build.txt, same label
+        assert_eq!(version_label(&s), format!("{app} · openGym 1.4.5"));
+        assert_eq!(build_label("2.0.1-27"), "2.0.1 (build 27)");
+        assert_eq!(build_label("odd"), "odd");
         fs::remove_dir_all(&p.root).unwrap();
     }
 

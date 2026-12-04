@@ -62,14 +62,14 @@ fn status(p: &Paths, json: bool) -> i32 {
             State::Down => "openGym is not running",
         }
     );
-    let build = s.build.map(|b| format!(" (build {b})")).unwrap_or_default();
-    println!("Version {}{build} · Unofficial server", s.version);
+    let build = s.build.as_deref().and_then(|b| b.rsplit_once('-')).map(|(_, n)| format!(" (build {n})")).unwrap_or_default();
+    println!("Version {}{build} · openGym {} · Unofficial server", env!("CARGO_PKG_VERSION"), s.version);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     println!("Last sync: {}", s.last_sync.map_or("never".into(), |t| status::ago(t, now)));
     println!("Last backup: {}", s.last_backup.as_deref().unwrap_or("none yet"));
     println!("Phone: {}", s.phone.as_deref().unwrap_or("off (turn it on with: opengym-server phone on)"));
     if let Some(u) = s.update {
-        println!("Update available: build {u}. Install it from the icon, or run: opengym-server update");
+        println!("Update available: {}. Install it from the icon, or run: opengym-server update", status::build_label(&u));
     }
     if let Some(f) = s.flow_problem {
         println!("{f}");
@@ -200,12 +200,12 @@ fn newest_release(p: &Paths) -> Option<i32> {
     };
     if !update::newer_build(&latest.build, &build) {
         if installed.as_deref() == Some(build.as_str()) {
-            println!("openGym Server is up to date (build {build}).");
+            println!("openGym Server is up to date ({}).", status::build_label(&build));
             return Some(0);
         }
         return None;
     }
-    println!("Downloading openGym Server build {}…", latest.build);
+    println!("Downloading openGym Server {}…", status::build_label(&latest.build));
     let key = update::unhex(update::RELEASE_KEY_HEX).expect("the release key is hex");
     if let Err(e) = update::stage(p, &latest, &key) {
         eprintln!("{e}");

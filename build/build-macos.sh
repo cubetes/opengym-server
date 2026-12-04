@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the Mac package on this Mac: prepare-server.sh, then package.sh macos-arm64.
-# Usage: build/build-macos.sh v1.4.5 [build number]   → out/openGym-Server-<version>-<n>-macos-arm64.dmg
+# Usage: build/build-macos.sh v1.4.5 [build number]   → out/openGym-Server-<app version>-<n>-macos-arm64.dmg
 set -eu
 [ $# -ge 1 ] && [ $# -le 2 ] || { echo "usage: build/build-macos.sh <tag, e.g. v1.4.5> [build number]" >&2; exit 2; }
 HERE="$(cd "$(dirname "$0")" && pwd)"

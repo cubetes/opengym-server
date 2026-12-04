@@ -419,7 +419,7 @@ pub fn upgrade(p: &Paths) -> Flow {
     Flow::new("Update", steps, &p.root).with_next(move || {
         mark_installed(&r);
         let v = crate::status::version(&r);
-        format!("openGym Server is up to date: version {v}.")
+        format!("openGym Server is up to date: {} · openGym {v}.", env!("CARGO_PKG_VERSION"))
     })
 }
 

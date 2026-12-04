@@ -1,5 +1,6 @@
-# Once a day: when openGym has a newer release than the one we build, start build.yml for it with
-# `release` on. That build publishes a signed release only if every test passes.
+# Once a day: when openGym has a newer release than the one we build, commit it to main with this
+# app's next patch version (2.0.0 -> 2.0.1), then start build.yml with `release` on. That build
+# publishes a signed release only if every test passes.
 name: release
 
 on:
@@ -9,7 +10,7 @@ on:
 
 permissions:
   actions: write
-  contents: read
+  contents: write
 
 jobs:
   check:
@@ -24,8 +25,18 @@ jobs:
           echo "$LATEST" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::openGym's latest tag looks odd: $LATEST"; exit 1; }
           OURS=$(cat build/OPENGYM_TAG)
           if [ "$LATEST" != "$OURS" ] && [ "$(printf '%s\n%s\n' "$OURS" "$LATEST" | sort -V | tail -1)" = "$LATEST" ]; then
-            echo "openGym $LATEST is out (we build $OURS): starting a release."
-            gh workflow run build.yml --ref main -f tag="$LATEST" -f release=true
+            V=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' app/Cargo.toml | head -1)
+            [ -n "$V" ] || { echo "::error::Couldn't read the version in app/Cargo.toml."; exit 1; }
+            NEXT=${V%.*}.$((${V##*.} + 1))
+            echo "openGym $LATEST is out (we build $OURS): releasing openGym Server $NEXT."
+            echo "$LATEST" > build/OPENGYM_TAG
+            perl -0pi -e "s/^version = \"\Q$V\E\"$/version = \"$NEXT\"/m" app/Cargo.toml
+            perl -0pi -e "s/(name = \"opengym-server\"\nversion = )\"\Q$V\E\"/\$1\"$NEXT\"/" app/Cargo.lock
+            [ "$(git diff --numstat | wc -l)" -eq 3 ] || { git diff; echo "::error::The version bump didn't touch exactly 3 files."; exit 1; }
+            # A push with this token starts no build of its own; the release build below is the one.
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "openGym Server $NEXT: openGym ${LATEST#v}"
+            git push -q origin HEAD:main
+            gh workflow run build.yml --ref main -f release=true
           else
             echo "openGym $OURS is the newest."
           fi

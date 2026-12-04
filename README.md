@@ -149,7 +149,7 @@ them gone.
 
 ## Building
 
-Mac: `build/build-macos.sh v1.4.6` makes `out/openGym-Server-<version>-<n>-macos-arm64.dmg`.
+Mac: `build/build-macos.sh v1.4.6` makes `out/openGym-Server-<app version>-<n>-macos-arm64.dmg`.
 Needs Rust, Node 26 and Xcode's command line tools.
 
 All four packages (Mac, Windows, Linux x64 and arm64) are built and tested by
@@ -160,9 +160,16 @@ Tests: `cargo test --manifest-path app/Cargo.toml --features tray` and
 
 ## Releases
 
-`.github/workflows/release.yml` runs once a day. When openGym has a newer release, it starts
-`build.yml` for it with `release` on; that build publishes a release only if every test passes. To
-release by hand (a change to this app), run `build.yml` on `main` with `release` on.
+openGym Server has its own version (`version` in `app/Cargo.toml`, 2.0.0 onwards); the openGym
+version it runs is `build/OPENGYM_TAG`. A release is tagged `v<version>-<build>`, the build being the
+CI run number, for example `v2.0.1-27`: openGym Server 2.0.1 (build 27). Every release needs a new
+version; the release job refuses one that is already out.
+
+`.github/workflows/release.yml` runs once a day. When openGym has a newer release, it commits that
+tag with the next patch version (2.0.0 → 2.0.1) and starts `build.yml` with `release` on; that build
+publishes a release only if every test passes. To release a change to this app by hand, raise the
+version (2.0 → 2.1 for a feature; 3.0 when an update needs care), push, then run `build.yml` on
+`main` with `release` on.
 
 The release job signs `SHA256SUMS` with the `UPDATE_SIGNING_KEY` secret (an Ed25519 key in PEM). It
 refuses to sign unless that key matches `RELEASE_KEY_HEX` in `app/src/update.rs`, the public key

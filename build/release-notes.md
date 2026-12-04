@@ -1,8 +1,8 @@
-Runs [openGym {VERSION}](https://github.com/DuarteSantos8/openGym/releases/tag/v{VERSION}) on your own computer. Unofficial: not part of openGym and not made by its authors.
+openGym Server {VERSION} runs [openGym {OPENGYM}](https://github.com/DuarteSantos8/openGym/releases/tag/v{OPENGYM}) on your own computer. Unofficial: not part of openGym and not made by its authors.
 
 ## What's new
 
-- **openGym {VERSION}.** What changed in openGym is in [its own release notes](https://github.com/DuarteSantos8/openGym/releases/tag/v{VERSION}).
+- **openGym {OPENGYM}.** What changed in openGym is in [its own release notes](https://github.com/DuarteSantos8/openGym/releases/tag/v{OPENGYM}).
 
 | System | Download |
 |---|---|

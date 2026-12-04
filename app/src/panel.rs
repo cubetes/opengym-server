@@ -115,7 +115,7 @@ mod tests {
         let p = panel_state(Some(&status(State::Up)), &PhoneStatus::On("https://my-mac.tail1234.ts.net/".into()), None, "2026-11-29", NOW);
         assert_eq!((p.kind, p.title.as_str(), p.sub.as_str()), ("ok", "Online", "Everything is running"));
         let rows: Vec<(&str, &str)> = p.rows.iter().map(|r| (r.key, r.value.as_str())).collect();
-        assert_eq!(rows, [("sync", "5 minutes ago"), ("backup", "Today"), ("phone", "my-mac"), ("version", "1.4.5 · build 2 · unofficial")]);
+        assert_eq!(rows, [("sync", "5 minutes ago"), ("backup", "Today"), ("phone", "my-mac"), ("version", format!("{} · openGym 1.4.5 · unofficial", env!("CARGO_PKG_VERSION")).as_str())]);
         assert_eq!(row(&p, "sync").label, "Last sync");
         assert_eq!(row(&p, "backup").label, "Last backup");
         assert_eq!(p.main, b("open", "Open openGym"));

@@ -293,6 +293,12 @@ jobs:
           pattern: package-*
           merge-multiple: true
           path: out
+      # Every release has its own app version, and builds the openGym version the repo names.
+      - name: Versions
+        run: |
+          [ "$TAG" = "$(cat build/OPENGYM_TAG)" ] || { echo "::error::This builds openGym $TAG but build/OPENGYM_TAG says $(cat build/OPENGYM_TAG). Commit the tag (and a new version in app/Cargo.toml) first."; exit 1; }
+          VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' app/Cargo.toml | head -1)
+          ! gh release list --limit 1000 --json tagName --jq '.[].tagName' | grep -q "^v$VERSION-" || { echo "::error::openGym Server $VERSION is already released. Raise the version in app/Cargo.toml."; exit 1; }
       - name: Checksums
         run: |
           [ "$(find out -type f | wc -l)" -eq 4 ] || { ls -l out; echo "::error::Expected the 4 packages."; exit 1; }
@@ -317,15 +323,7 @@ jobs:
         run: |
           # The release is named after the packages, so the app always finds its own file in it.
           BUILD=$(find out -name '*-linux-x64.tar.gz' -exec basename {} \; | sed -n 's/^openGym-Server-\(.*\)-linux-x64\.tar\.gz$/\1/p')
-          VERSION=${BUILD%-*}
+          VERSION=${BUILD%-*} OPENGYM=${TAG#v}
           [ "$BUILD" = "$VERSION-$GITHUB_RUN_NUMBER" ] || { echo "::error::Unexpected package name: $BUILD"; exit 1; }
-          sed -e "s/{VERSION}/$VERSION/g" -e "s/{BUILD}/$BUILD/g" build/release-notes.md > "$RUNNER_TEMP/notes.md"
-          gh release create "v$BUILD" out/* --target "$GITHUB_SHA" --title "openGym Server $VERSION (build $GITHUB_RUN_NUMBER)" --notes-file "$RUNNER_TEMP/notes.md" --latest
-      # So tomorrow's check in release.yml is quiet. A push with this token starts no new build.
-      - name: Remember the openGym version
-        run: |
-          git fetch -q origin main && git checkout -q -B main origin/main
-          [ "$(cat build/OPENGYM_TAG)" = "$TAG" ] && exit 0
-          echo "$TAG" > build/OPENGYM_TAG
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "Build openGym ${TAG#v}"
-          git push -q origin main
+          sed -e "s/{VERSION}/$VERSION/g" -e "s/{OPENGYM}/$OPENGYM/g" -e "s/{BUILD}/$BUILD/g" build/release-notes.md > "$RUNNER_TEMP/notes.md"
+          gh release create "v$BUILD" out/* --target "$GITHUB_SHA" --title "openGym Server $VERSION (openGym $OPENGYM)" --notes-file "$RUNNER_TEMP/notes.md" --latest
