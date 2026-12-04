@@ -90,8 +90,13 @@ if [ "$TARGET" = macos-arm64 ]; then
     PKG="$PKG.dmg"
     ln -s /Applications "$TMP/pkg/Applications"
     cp "$REPO/README.md" "$TMP/pkg/Read me.md" && cp "$PREP/LICENSE" "$TMP/pkg/LICENSE (openGym, AGPL-3.0).txt"
-    rm -f "$PKG"
-    hdiutil create -quiet -volname "openGym Server" -srcfolder "$TMP/pkg" -format ULFO "$PKG" || fail "hdiutil couldn't make the dmg."
+    # hdiutil now and then fails with "Resource busy" on a busy machine: three tries.
+    for try in 1 2 3; do
+        rm -f "$PKG"
+        hdiutil create -quiet -volname "openGym Server" -srcfolder "$TMP/pkg" -format ULFO "$PKG" 2>"$TMP/hdiutil.log" && break
+        [ "$try" = 3 ] && fail "hdiutil couldn't make the dmg: $(cat "$TMP/hdiutil.log")"
+        sleep 10
+    done
 elif [ "$TARGET" = windows-x64 ]; then
     step "Making the zip"
     PKG="$PKG.zip"
