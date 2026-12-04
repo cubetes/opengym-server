@@ -157,6 +157,66 @@ jobs:
           name: panel-${{ matrix.target }}
           path: ${{ runner.temp }}/panel-*.png
           if-no-files-found: warn
+      # What the panel's Install… does, with a fake newer build of the same package: the icon starts
+      # the downloaded copy's `update --then-icon --after <icon>` and quits; that swaps the app in,
+      # restarts the server and starts the new icon. (Download and signature checks: unit tests.)
+      - name: Install an update (the icon's way)
+        run: |
+          T=$RUNNER_TEMP
+          [ "$RUNNER_OS" = Windows ] && T=$(cygpath -m "$RUNNER_TEMP")
+          H=$OPENGYM_SERVER_HOME
+          case $RUNNER_OS in
+            macOS) TRAY="$T/openGym Server.app/Contents/MacOS/opengym-server-tray" SRC="$T/openGym Server.app" IN="Contents/Resources" BIN="Contents/MacOS/opengym-server" ;;
+            Windows) TRAY="$H/app/opengym-server-tray.exe" SRC="$T/openGym Server" IN="." BIN="opengym-server.exe" ;;
+            Linux) TRAY="$H/app/opengym-server-tray" SRC="$T/opengym-server" IN="." BIN="opengym-server" ;;
+          esac
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get install -yq xvfb dbus-x11 libwebkit2gtk-4.1-0 libayatana-appindicator3-1 > /dev/null
+            Xvfb :98 -screen 0 1600x1000x24 & sleep 2
+            export DISPLAY=:98 WEBKIT_DISABLE_DMABUF_RENDERER=1
+            eval "$(dbus-launch --sh-syntax)" # a session bus here, so $! below is the icon itself
+          fi
+          if [ "$RUNNER_OS" = Windows ]; then
+            PID=$(powershell -NoProfile -Command "(Start-Process -FilePath '$(cygpath -w "$TRAY")' -PassThru).Id" | tr -d '\r')
+          else
+            "$TRAY" > "$RUNNER_TEMP/old-tray.log" 2>&1 &
+            PID=$!
+          fi
+          sleep 10
+          OLD=$(tr -d '\r' < "$RES/build.txt")
+          NEW="${OLD%-*}-99999"
+          # Unpacked aside and moved in whole, as the icon's download does: a half-made update/ is
+          # one the running icon would clean away.
+          S="$T/staging/update"
+          mkdir -p "$S/$NEW"
+          cp -R "$SRC" "$S/$NEW/"
+          echo "$NEW" > "$S/$NEW/$(basename "$SRC")/$IN/build.txt"
+          echo "$NEW" > "$S/ready"
+          mv "$S" "$H/update"
+          "$H/update/$NEW/$(basename "$SRC")/$BIN" update --then-icon --after "$PID" > "$RUNNER_TEMP/update.out" 2>&1 &
+          UPD=$!
+          sleep 5
+          if [ "$RUNNER_OS" = Windows ]; then taskkill //PID "$PID" //F; else kill "$PID"; fi
+          for _ in $(seq 300); do kill -0 "$UPD" 2>/dev/null || break; sleep 1; done
+          CODE=0; wait "$UPD" || CODE=$?
+          show() { echo "--- update"; cat "$RUNNER_TEMP/update.out"; echo "--- new icon"; cat "$H/logs/tray.log" 2>/dev/null || true; }
+          fail() { echo "::error::$1"; show; exit 1; }
+          [ "$CODE" = 0 ] || fail "update exited $CODE"
+          if [ "$RUNNER_OS" = Windows ]; then
+            tasklist //FI "PID eq $PID" //NH | grep -q opengym-server-tray && fail "the old icon is still running"
+            ICONS=$(tasklist //FI "IMAGENAME eq opengym-server-tray.exe" //NH | grep -c opengym-server-tray || true)
+          else
+            kill -0 "$PID" 2>/dev/null && fail "the old icon is still running"
+            ICONS=$( (pgrep -f opengym-server-tray || true) | wc -l | tr -d ' ')
+          fi
+          [ "$RUNNER_OS" = macOS ] && GOT="$H/app/Contents/Resources/build.txt" || GOT="$H/app/build.txt"
+          [ "$(tr -d '\r' < "$GOT")" = "$NEW" ] || fail "the installed build.txt isn't $NEW"
+          [ "$(tr -d '\r' < "$H/.installed-build")" = "$NEW" ] || fail ".installed-build isn't $NEW"
+          API=$(sed -n 's/^PORT=//p' "$H/.env" | tr -d '\r')
+          curl -fsS "http://127.0.0.1:$API/api/health" > /dev/null || fail "the server doesn't answer after the update"
+          [ "$ICONS" = 1 ] || fail "$ICONS icons are running, not 1"
+          show
+          if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM opengym-server-tray.exe; else pkill -f opengym-server-tray; fi
       - if: always()
         run: '"$EXE" uninstall --yes'
       - name: Nothing left running
