@@ -974,6 +974,7 @@ mod tests {
             last_backup: Some("2026-11-29".into()),
             phone: None,
             update: None,
+            update_ready: false,
             flow_problem: None,
             problem: None,
         }

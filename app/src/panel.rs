@@ -94,6 +94,7 @@ mod tests {
             last_backup: Some("2026-11-29".into()),
             phone: Some("https://m.ts.net".into()),
             update: None,
+            update_ready: false,
             flow_problem: None,
             problem: None,
         }

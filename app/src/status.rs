@@ -1,7 +1,9 @@
-// What `status`, the tray and scripts show: is it up, which version, last sync, last backup, updates.
+// What `status`, the tray and scripts show: is it up, which version, last sync, last backup, and a
+// newer build of this app.
 use crate::backup;
 use crate::paths::Paths;
-use crate::settings::{env_value, is_newer};
+use crate::settings::env_value;
+use crate::update;
 use crate::steps::{FlowState, StepState};
 use serde::Serialize;
 use serde_json::Value;
@@ -28,8 +30,10 @@ pub struct Status {
     pub last_backup: Option<String>,
     /// The phone address (an https ORIGIN).
     pub phone: Option<String>,
-    /// openGym's newer version, when there is one.
+    /// This app's newer build ("1.4.7-15"), when there is one.
     pub update: Option<String>,
+    /// That build is downloaded, checked and waiting to be installed.
+    pub update_ready: bool,
     /// Where the last set-up / phone / upgrade flow stopped, when it did not finish.
     pub flow_problem: Option<String>,
     /// When partly running: which part stopped answering.
@@ -48,8 +52,7 @@ fn judge(api: bool, web: bool, remote: bool) -> (State, Option<String>) {
     }
 }
 
-const UPSTREAM: &str = "https://raw.githubusercontent.com/DuarteSantos8/openGym/main/api/package.json";
-const DAY: u64 = 86_400;
+pub(crate) const DAY: u64 = 86_400;
 
 pub(crate) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(5))).build().into()
@@ -89,15 +92,15 @@ pub fn read(p: &Paths) -> Status {
     // between an upgrade and the restart. The server has no version route.
     let version = version(p);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    let fetch = || {
-        let text = agent().get(UPSTREAM).call().ok()?.body_mut().read_to_string().ok()?;
-        serde_json::from_str::<Value>(&text).ok()?["version"].as_str().map(String::from)
-    };
+    let build = fs::read_to_string(p.resources.join("build.txt")).ok().map(|b| b.trim().to_string());
+    // No build.txt = run from source: nothing to update, and GitHub isn't asked.
+    let newer = build.as_deref().and_then(|b| upstream(&p.root, now, &|| update::latest().map(|r| r.build)).filter(|u| update::newer_build(u, b)));
     Status {
         state,
-        update: upstream(&p.root, now, &fetch).filter(|u| is_newer(u, &version)),
+        update_ready: newer.is_some() && update::ready(&p.root) == newer,
+        update: newer,
         version,
-        build: fs::read_to_string(p.resources.join("build.txt")).ok().map(|b| b.trim().to_string()),
+        build,
         last_sync: last_sync(&p.data()),
         last_backup: backup::last_backup(p),
         phone,
@@ -149,10 +152,11 @@ fn last_sync(data: &Path) -> Option<u64> {
     pushes.chain(pulls).max()
 }
 
-/// openGym's latest version, asked at most once a day; `fetch` asks GitHub. A failed ask keeps the
-/// last answer and still waits a day, so an offline tray doesn't wait on GitHub every 30 s.
+/// This app's latest release build, asked at most once a day; `fetch` asks GitHub. A failed ask
+/// keeps the last answer and still waits a day, so an offline tray doesn't wait on GitHub every 30 s.
+/// Not `.upstream-check`: that older file holds openGym's version, not a build.
 fn upstream(root: &Path, now: u64, fetch: &dyn Fn() -> Option<String>) -> Option<String> {
-    let file = root.join(".upstream-check");
+    let file = root.join(".release-check");
     let cached = fs::read_to_string(&file).unwrap_or_default();
     let mut lines = cached.lines();
     let checked: u64 = lines.next().and_then(|t| t.parse().ok()).unwrap_or(0);
@@ -200,7 +204,7 @@ mod tests {
     fn status_down_without_env() {
         let p = temp("status-down");
         // A fresh check is cached, so this test never asks GitHub.
-        fs::write(p.root.join(".upstream-check"), format!("{}\n1.4.6\n", now())).unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n1.4.6-3\n", now())).unwrap();
         fs::create_dir_all(p.server().join("api")).unwrap();
         fs::write(p.server().join("api").join("package.json"), r#"{"name":"gym-api","version":"1.4.5"}"#).unwrap();
         fs::write(p.resources.join("build.txt"), "1.4.5-2\n").unwrap();
@@ -216,7 +220,11 @@ mod tests {
         assert_eq!(s.state, State::Down);
         assert_eq!(s.version, "1.4.5");
         assert_eq!(s.build.as_deref(), Some("1.4.5-2"));
-        assert_eq!(s.update.as_deref(), Some("1.4.6"));
+        assert_eq!(s.update.as_deref(), Some("1.4.6-3"));
+        assert!(!s.update_ready);
+        fs::create_dir_all(p.root.join("update")).unwrap();
+        fs::write(p.root.join("update").join("ready"), "1.4.6-3\n").unwrap();
+        assert!(read(&p).update_ready);
         assert_eq!(s.phone, None);
         assert_eq!(s.last_backup, None);
         assert_eq!(s.flow_problem.as_deref(), Some("Set-up stopped at: Downloading the exercise pictures from openGym"));
@@ -245,7 +253,7 @@ mod tests {
     #[test]
     fn stranger_on_our_port_is_not_online() {
         let p = temp("status-stranger");
-        fs::write(p.root.join(".upstream-check"), format!("{}\n\n", now())).unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n\n", now())).unwrap();
         let (api, web) = (serve(), serve());
         fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\n")).unwrap();
         fs::write(p.root.join("port-taken"), api.to_string()).unwrap();
@@ -260,7 +268,7 @@ mod tests {
     #[test]
     fn status_up_and_partial() {
         let p = temp("status-up");
-        fs::write(p.root.join(".upstream-check"), format!("{}\n\n", now())).unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n\n", now())).unwrap();
         let (api, web) = (serve(), serve());
         fs::write(p.env_file(), format!("PORT={api}\nWEB_PORT={web}\nORIGIN=http://localhost:{web}\n")).unwrap();
         assert_eq!(read(&p).state, State::Up);
@@ -292,6 +300,38 @@ mod tests {
         assert_eq!(judge(true, true, false), (State::Partial, Some("Your phone can't reach it through Tailscale".into())));
         assert_eq!(judge(true, true, true), (State::Up, None));
         assert_eq!(judge(false, false, true), (State::Down, None));
+    }
+
+    #[test]
+    fn only_this_apps_newer_build_is_an_update() {
+        let p = temp("status-release");
+        fs::create_dir_all(&p.resources).unwrap();
+        // The old check's file (openGym's version) means something else now.
+        fs::write(p.root.join(".upstream-check"), format!("{}\n1.4.7\n", now())).unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n\n", now())).unwrap();
+        fs::write(p.resources.join("build.txt"), "1.4.6-14\n").unwrap();
+        assert_eq!(read(&p).update, None);
+        fs::write(p.root.join(".release-check"), format!("{}\n1.4.6-14\n", now())).unwrap();
+        assert_eq!(read(&p).update, None, "the same build is no update");
+        // Run from source (no build.txt): never an update.
+        fs::write(p.root.join(".release-check"), format!("{}\n1.4.7-15\n", now())).unwrap();
+        fs::remove_file(p.resources.join("build.txt")).unwrap();
+        assert_eq!(read(&p).update, None);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn newer_release_replaces_staged() {
+        let p = temp("status-restage");
+        fs::create_dir_all(p.root.join("update")).unwrap();
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::write(p.resources.join("build.txt"), "1.4.6-14\n").unwrap();
+        fs::write(p.root.join("update").join("ready"), "1.4.7-15\n").unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n1.4.7-16\n", now())).unwrap();
+        let s = read(&p);
+        assert_eq!((s.update.as_deref(), s.update_ready), (Some("1.4.7-16"), false));
+        assert!(crate::update::should_download(s.update.as_deref(), s.update_ready, None, now()));
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     #[test]

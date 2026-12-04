@@ -4,6 +4,8 @@ use serde_json::Value;
 use std::io;
 use std::path::Path;
 
+const LATEST: &str = "https://api.github.com/repos/cubetes/opengym-server/releases/latest";
+
 pub const RELEASES: &str = "https://github.com/cubetes/opengym-server/releases";
 /// The Ed25519 public key every release's SHA256SUMS is signed with. CI greps this line.
 pub const RELEASE_KEY_HEX: &str = "e72bc7f0ae71ba214bf3005f88ffa7ff159e081e50d14feb12baa670a46eddc1";
@@ -53,6 +55,22 @@ pub fn parse_release(json: &Value, target: &str) -> Option<Release> {
         assets.iter().find(|a| a["name"] == name)?["browser_download_url"].as_str().map(String::from)
     };
     Some(Release { package: url(&file)?, sums: url("SHA256SUMS")?, sig: url("SHA256SUMS.sig")?, build: build.into(), target: target.into(), file })
+}
+
+/// The newest release, when it has a package for this computer.
+pub fn latest() -> Option<Release> {
+    let text = crate::status::agent().get(LATEST).call().ok()?.body_mut().read_to_string().ok()?;
+    parse_release(&serde_json::from_str(&text).ok()?, target())
+}
+
+/// The build that is downloaded, checked and waiting in `<root>/update/`.
+pub fn ready(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join("update").join("ready")).ok().map(|b| b.trim().to_string()).filter(|b| !b.is_empty())
+}
+
+/// Download when there is an update not yet waiting, at most one try a day.
+pub fn should_download(update: Option<&str>, ready: bool, tried_at: Option<u64>, now: u64) -> bool {
+    update.is_some() && !ready && tried_at.is_none_or(|t| now.saturating_sub(t) >= crate::status::DAY)
 }
 
 /// "1.4.7-15" against "1.4.6-14": openGym's version, then the run number.
@@ -226,6 +244,28 @@ mod tests {
         std::fs::write(&f, &data).unwrap();
         assert_eq!(sha256_file(&f).unwrap(), sha(&data));
         std::fs::remove_file(&f).unwrap();
+    }
+
+    const T: u64 = 1_790_000_000;
+
+    #[test]
+    fn download_once_a_day() {
+        assert!(should_download(Some("1.4.7-15"), false, None, T));
+        assert!(!should_download(Some("1.4.7-15"), true, None, T));
+        assert!(!should_download(None, false, None, T));
+        assert!(!should_download(Some("1.4.7-15"), false, Some(T), T + 3600));
+        assert!(should_download(Some("1.4.7-15"), false, Some(T), T + 86_400));
+    }
+
+    #[test]
+    fn ready_marker() {
+        let d = std::env::temp_dir().join(format!("ogs-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(ready(&d), None);
+        std::fs::create_dir_all(d.join("update")).unwrap();
+        std::fs::write(d.join("update").join("ready"), "1.4.7-15\n").unwrap();
+        assert_eq!(ready(&d).as_deref(), Some("1.4.7-15"));
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
