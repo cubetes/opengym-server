@@ -4,7 +4,7 @@ use opengym_server::flows::{self, Mode};
 use opengym_server::paths::{Os, Paths};
 use opengym_server::status::{self, State};
 use opengym_server::steps::run_in_terminal;
-use opengym_server::{autostart, backup, cmd, settings, supervisor};
+use opengym_server::{autostart, backup, cmd, settings, supervisor, update};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -18,7 +18,7 @@ const HELP: &str = "openGym Server (unofficial): runs openGym on this computer.
   opengym-server logs [-f]           print the server log (-f: keep following it)
   opengym-server backup              make today's copy of your data now
   opengym-server phone on [--yes]    phone access through Tailscale Serve
-  opengym-server update              after new app files are in place: restart onto them
+  opengym-server update              install the newest release (or, after new app files are in place, restart onto them)
   opengym-server uninstall [--yes]   stop, remove start entries and phone access; keeps your data
   opengym-server open                open openGym in the browser
   opengym-server run                 the server itself (the computer starts it; not for people)
@@ -69,7 +69,7 @@ fn status(p: &Paths, json: bool) -> i32 {
     println!("Last backup: {}", s.last_backup.as_deref().unwrap_or("none yet"));
     println!("Phone: {}", s.phone.as_deref().unwrap_or("off (turn it on with: opengym-server phone on)"));
     if let Some(u) = s.update {
-        println!("Update available: openGym {u} (https://github.com/cubetes/opengym-server/releases)");
+        println!("Update available: build {u}. Install it from the icon, or run: opengym-server update");
     }
     if let Some(f) = s.flow_problem {
         println!("{f}");
@@ -156,6 +156,80 @@ fn setup(p: &Paths, flags: &[&str]) -> i32 {
     run_in_terminal(&flows::setup(p, mode), yes)
 }
 
+/// `[]`, `--after <pid>` or `--then-icon --after <pid>`: (start the icon after, wait for this pid).
+fn update_flags(f: &[&str]) -> Option<(bool, Option<u32>)> {
+    match f {
+        [] => Some((false, None)),
+        ["--after", pid] => Some((false, Some(pid.parse().ok()?))),
+        ["--then-icon", "--after", pid] => Some((true, Some(pid.parse().ok()?))),
+        _ => None,
+    }
+}
+
+fn update(p: &Paths, flags: &[&str]) -> i32 {
+    let Some((icon, after)) = update_flags(flags) else { return usage() };
+    if let Some(pid) = after {
+        // The icon quits once it has started us; Windows can't move its folder while it runs.
+        update::wait_gone(pid, Duration::from_secs(30));
+    }
+    if flags.is_empty() && !update::is_staged(p) && p.resources == flows::installed_resources(p) && let Some(code) = newest_release(p) {
+        return code;
+    }
+    let code = run_in_terminal(&flows::upgrade(p), false);
+    if code != 0 {
+        // Never leave the server stopped.
+        let _ = autostart::start(&Paths { resources: flows::installed_resources(p), ..p.clone() });
+    }
+    if icon {
+        flows::start_icon(p);
+    }
+    code
+}
+
+/// From the installed copy: download and check the newest release, then run its own `update`.
+/// None: nothing to download, so the installed files are restarted onto as before.
+fn newest_release(p: &Paths) -> Option<i32> {
+    let build = fs::read_to_string(p.resources.join("build.txt")).ok().map(|b| b.trim().to_string())?;
+    let installed = fs::read_to_string(p.root.join(".installed-build")).ok().map(|b| b.trim().to_string());
+    let Some(latest) = update::latest() else {
+        if installed.as_deref() == Some(build.as_str()) {
+            eprintln!("Couldn't reach GitHub to look for a newer release. Check the internet connection and try again.");
+            return Some(1);
+        }
+        return None;
+    };
+    if !update::newer_build(&latest.build, &build) {
+        if installed.as_deref() == Some(build.as_str()) {
+            println!("openGym Server is up to date (build {build}).");
+            return Some(0);
+        }
+        return None;
+    }
+    println!("Downloading openGym Server build {}…", latest.build);
+    let key = update::unhex(update::RELEASE_KEY_HEX).expect("the release key is hex");
+    if let Err(e) = update::stage(p, &latest, &key) {
+        eprintln!("{e}");
+        return Some(1);
+    }
+    let Some(s) = update::staged(p) else {
+        eprintln!("The downloaded update is gone. Run this again.");
+        return Some(1);
+    };
+    let mut c = std::process::Command::new(s.exe("opengym-server"));
+    c.arg("update");
+    if cfg!(windows) {
+        // Windows can't move a folder whose program runs: it waits for us, and prints on this console.
+        let me = std::process::id().to_string();
+        return Some(c.args(["--after", &me]).spawn().map_or_else(|e| fail(&format!("Couldn't start the update: {e}")), |_| 0));
+    }
+    Some(c.status().map_or_else(|e| fail(&format!("Couldn't start the update: {e}")), |st| st.code().unwrap_or(1)))
+}
+
+fn fail(e: &str) -> i32 {
+    eprintln!("{e}");
+    1
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -182,7 +256,7 @@ fn main() {
         ["logs", "-f"] => logs(&q, true),
         ["backup"] => backup_now(&q),
         ["phone", "on", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::phone(&q, y), y)),
-        ["update"] => run_in_terminal(&flows::upgrade(&p), false),
+        ["update", flags @ ..] => update(&p, flags),
         ["uninstall", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::uninstall(&q), y)),
         ["open"] => open(&q),
         ["run"] => supervisor::run(&q),
@@ -200,4 +274,19 @@ fn main() {
         _ => usage(),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_flags_accepted() {
+        assert_eq!(update_flags(&[]), Some((false, None)));
+        assert_eq!(update_flags(&["--after", "12"]), Some((false, Some(12))));
+        assert_eq!(update_flags(&["--then-icon", "--after", "12"]), Some((true, Some(12))));
+        assert_eq!(update_flags(&["--then-icon"]), None);
+        assert_eq!(update_flags(&["--after", "x"]), None);
+        assert_eq!(update_flags(&["--after"]), None);
+    }
 }
