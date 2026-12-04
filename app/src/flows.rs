@@ -1,12 +1,14 @@
 // The step lists people see: set-up, phone access, update, uninstall and the exercise pictures.
 // Each `*_steps` builder takes what it would otherwise look up on the system, so tests can fake it.
 use crate::autostart;
+use crate::cmd;
 use crate::media;
 use crate::paths::{Os, Paths};
 use crate::settings::{choose_ports, env_port, env_value, https_origin, with_origin};
 use crate::status::{agent, answers, local_agent};
 use crate::steps::{Flow, Step, StepResult};
 use crate::tailscale::{self, PhoneStatus, our_serve_port, serve_port};
+use crate::update;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -116,30 +118,43 @@ fn copy_dir(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Copies the package to the App files folder: into `<install>.new`, then swapped in, so a failed
-/// copy leaves the old app working.
-fn install_files(p: &Paths) -> Result<Option<String>, String> {
-    if p.resources == p.install {
-        return Ok(Some("Already in place".into()));
-    }
-    let fail = |e: io::Error| format!("Couldn't copy the app to {}: {e}", p.install.display());
-    let (new, old) = (p.install.with_extension("new"), p.install.with_extension("old"));
+/// Copies `from` to `<to>.new`, runs `before_swap`, then swaps it in for `to`; a failure before the
+/// last rename leaves the old files working.
+fn swap_in(from: &Path, to: &Path, before_swap: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let fail = |e: io::Error| format!("Couldn't copy the app to {}: {e}", to.display());
+    let (new, old) = (to.with_extension("new"), to.with_extension("old"));
     let _ = fs::remove_dir_all(&new);
-    copy_dir(&p.resources, &new).map_err(fail)?;
-    // Windows can't replace files in use: the running server's go first.
-    let q = installed(p);
-    if autostart::is_running(&q) {
-        autostart::stop(&q)?;
-    }
+    copy_dir(from, &new).map_err(fail)?;
+    before_swap()?;
     let _ = fs::remove_dir_all(&old);
-    if p.install.exists() {
-        fs::rename(&p.install, &old).map_err(|e| format!("Couldn't replace the old app files: {e}. Quit the openGym Server icon and try again."))?;
+    if to.exists() {
+        fs::rename(to, &old).map_err(|e| format!("Couldn't replace the old app files: {e}. Quit the openGym Server icon and try again."))?;
     }
-    if let Err(e) = fs::rename(&new, &p.install) {
-        let _ = fs::rename(&old, &p.install);
+    if let Err(e) = fs::rename(&new, to) {
+        let _ = fs::rename(&old, to);
         return Err(fail(e));
     }
     let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
+/// Where the installed app keeps build.txt.
+pub fn installed_resources(p: &Paths) -> PathBuf {
+    if Os::current() == Os::Mac { p.install.join("Contents").join("Resources") } else { p.install.clone() }
+}
+
+/// Copies the package to the App files folder (a Mac app: the whole `.app`).
+fn install_files(p: &Paths) -> Result<Option<String>, String> {
+    let in_app = p.resources.ends_with(Path::new("Contents").join("Resources"));
+    let from = if in_app { p.resources.parent().and_then(Path::parent).unwrap_or(&p.resources) } else { &p.resources };
+    if from == p.install {
+        return Ok(Some("Already in place".into()));
+    }
+    swap_in(from, &p.install, || {
+        // Windows can't replace files in use: the running server's go first.
+        let q = Paths { resources: installed_resources(p), ..p.clone() };
+        if autostart::is_running(&q) { autostart::stop(&q) } else { Ok(()) }
+    })?;
     let mut said = p.install.display().to_string();
     if Os::current() == Os::Linux && !test_home() {
         said = link_command(p).map_or_else(|e| format!("{said} · {e}"), |()| format!("{said} · `opengym-server` is in ~/.local/bin"));
@@ -172,7 +187,8 @@ fn link_command(_p: &Paths) -> Result<(), String> {
 fn app_files_step(title: &str, p: &Paths) -> Step {
     let p = p.clone();
     Step::new(title, move |_| {
-        if Os::current() != Os::Mac {
+        // A downloaded update installs itself on a Mac too (before test mode, so CI swaps as well).
+        if Os::current() != Os::Mac || update::is_staged(&p) {
             return result(install_files(&p));
         }
         if test_home() {
@@ -393,7 +409,7 @@ pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
 }
 
 pub fn upgrade(p: &Paths) -> Flow {
-    let q = installed(p);
+    let q = if update::is_staged(p) { Paths { resources: installed_resources(p), ..p.clone() } } else { installed(p) };
     let mut steps = Vec::new();
     if q.resources != p.resources {
         steps.push(app_files_step("Installing the new app files", p));
@@ -405,6 +421,25 @@ pub fn upgrade(p: &Paths) -> Flow {
         let v = crate::status::version(&r);
         format!("openGym Server is up to date: version {v}.")
     })
+}
+
+/// Starts the installed copy's icon. False when it didn't stay up (Linux without its web view
+/// library stops at once).
+pub fn start_icon(p: &Paths) -> bool {
+    if Os::current() == Os::Mac && !test_home() {
+        let _ = cmd::capture("open", &["-n", &p.install.to_string_lossy()], Duration::from_secs(10));
+        return true;
+    }
+    // Test mode on a Mac: a folder named `app` isn't an app to `open`, so the binary is run itself.
+    let q = Paths { resources: installed_resources(p), ..p.clone() };
+    let _ = fs::create_dir_all(&p.logs);
+    match cmd::spawn_detached(&q.exe("opengym-server-tray"), &[], &p.logs.join("tray.log")) {
+        Ok(pid) => {
+            std::thread::sleep(Duration::from_secs(2));
+            cmd::pid_alive(pid)
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn media(p: &Paths) -> Flow {
@@ -804,6 +839,52 @@ mod tests {
         assert!(!p.install.join("old-only").exists());
         assert!(!p.install.with_extension("new").exists() && !p.install.with_extension("old").exists());
         assert_eq!(install_files(&Paths { resources: p.install.clone(), ..p.clone() }).unwrap().as_deref(), Some("Already in place"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn install_files_takes_the_whole_app() {
+        let p = temp("flow-install-app");
+        let contents = p.root.join("update").join("b").join("X.app").join("Contents");
+        fs::create_dir_all(contents.join("MacOS")).unwrap();
+        fs::create_dir_all(contents.join("Resources")).unwrap();
+        fs::write(contents.join("Info.plist"), "plist").unwrap();
+        fs::write(contents.join("MacOS").join("bin"), "bin").unwrap();
+        fs::write(contents.join("Resources").join("build.txt"), "9.9.9-1").unwrap();
+        let q = Paths { resources: contents.join("Resources"), ..p.clone() };
+        install_files(&q).unwrap();
+        assert!(p.install.join("Contents").join("Info.plist").is_file());
+        assert!(p.install.join("Contents").join("MacOS").join("bin").is_file());
+        assert!(p.install.join("Contents").join("Resources").join("build.txt").is_file());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn swap_in_keeps_old_when_stopped_short() {
+        let d = std::env::temp_dir().join(format!("ogs-swap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let (from, to) = (d.join("from"), d.join("to"));
+        fs::create_dir_all(&from).unwrap();
+        fs::write(from.join("new-only"), "new").unwrap();
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("old-only"), "old").unwrap();
+        assert_eq!(swap_in(&from, &to, || Err("stopped".into())), Err("stopped".into()));
+        assert!(to.join("old-only").is_file() && !to.join("new-only").exists());
+        swap_in(&from, &to, || Ok(())).unwrap();
+        assert!(to.join("new-only").is_file() && !to.join("old-only").exists());
+        assert!(!to.with_extension("new").exists() && !to.with_extension("old").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn upgrade_from_staged_copy_targets_install() {
+        let p = temp("flow-staged");
+        let q = Paths { resources: p.root.join("update").join("9.9.9-1").join("opengym-server"), ..p.clone() };
+        let f = upgrade(&q);
+        assert_eq!(f.state().steps[0].title, "Installing the new app files");
+        // The installed copy itself has nothing to install.
+        let i = Paths { resources: installed_resources(&p), ..p.clone() };
+        assert_ne!(upgrade(&i).state().steps[0].title, "Installing the new app files");
         fs::remove_dir_all(&p.root).unwrap();
     }
 

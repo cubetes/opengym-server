@@ -229,11 +229,6 @@ fn read_trim(f: &Path) -> Option<String> {
     fs::read_to_string(f).ok().map(|t| t.trim().to_string())
 }
 
-/// Where the installed app keeps build.txt.
-fn installed_resources(p: &Paths) -> PathBuf {
-    if cfg!(target_os = "macos") { p.install.join("Contents").join("Resources") } else { p.install.clone() }
-}
-
 fn unix_now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
@@ -256,25 +251,10 @@ fn open(target: &str) {
     }
 }
 
-/// Starts the installed copy's tray; this one then quits. False when the new one didn't stay up
-/// (Linux without its web view library stops at once): then this one keeps the icon.
+/// Starts the installed copy's tray; this one then quits. False when the new one didn't stay up:
+/// then this one keeps the icon.
 fn hand_over(p: &Paths) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = cmd::capture("open", &["-n", &p.install.to_string_lossy()], Duration::from_secs(10));
-        true
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = fs::create_dir_all(&p.logs);
-        match cmd::spawn_detached(&flows::installed(p).exe("opengym-server-tray"), &[], &p.logs.join("tray.log")) {
-            Ok(pid) => {
-                std::thread::sleep(Duration::from_secs(2));
-                cmd::pid_alive(pid)
-            }
-            Err(_) => false,
-        }
-    }
+    flows::start_icon(p)
 }
 
 struct Seen {
@@ -514,7 +494,7 @@ fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>
     let (mut bad_since, mut alerted, mut new_since, mut handover_failed) = (None, false, None, false);
     loop {
         let now = unix_now();
-        let (since, go) = handover(ours.as_deref(), read_trim(&installed_resources(&p).join("build.txt")).as_deref(), new_since, now);
+        let (since, go) = handover(ours.as_deref(), read_trim(&flows::installed_resources(&p).join("build.txt")).as_deref(), new_since, now);
         new_since = since;
         if go && !handover_failed {
             if hand_over(&p) {
