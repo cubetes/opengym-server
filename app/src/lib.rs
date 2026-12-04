@@ -11,3 +11,4 @@ pub mod status;
 pub mod steps;
 pub mod supervisor;
 pub mod tailscale;
+pub mod update;

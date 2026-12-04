@@ -1720,6 +1720,7 @@ dependencies = [
  "libc",
  "notify-rust",
  "png",
+ "ring",
  "serde",
  "serde_json",
  "tao",
