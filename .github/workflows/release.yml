@@ -1,0 +1,31 @@
+# Once a day: when openGym has a newer release than the one we build, start build.yml for it with
+# `release` on. That build publishes a signed release only if every test passes.
+name: release
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Newer openGym?
+        run: |
+          LATEST=$(gh api repos/DuarteSantos8/openGym/releases/latest --jq .tag_name)
+          echo "$LATEST" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::openGym's latest tag looks odd: $LATEST"; exit 1; }
+          OURS=$(cat build/OPENGYM_TAG)
+          if [ "$LATEST" != "$OURS" ] && [ "$(printf '%s\n%s\n' "$OURS" "$LATEST" | sort -V | tail -1)" = "$LATEST" ]; then
+            echo "openGym $LATEST is out (we build $OURS): starting a release."
+            gh workflow run build.yml --ref main -f tag="$LATEST" -f release=true
+          else
+            echo "openGym $OURS is the newest."
+          fi

@@ -111,12 +111,18 @@ This mode needs Tailscale, because the phone is the only way in. There is no ico
 
 ## Update
 
-- Mac: drag the new version to Applications, replace the old one, and open it.
-- Windows and Linux: unpack the new version and run its `opengym-server-tray`, as on the first
-  install. It copies the new app files over the old ones and restarts the server. Your data is not
-  touched.
+The icon looks for a new release once a day and downloads it by itself. When it is ready, the panel
+shows **Update** with the new version: click **Install…**, then **Install now**. openGym can't be
+reached for about a minute while it installs, then the new icon comes back. Your data is not touched.
 
-If the icon is already running, it notices the new version and hands over to it.
+Without a screen, `opengym-server update` does the same in the terminal.
+
+Every release is signed. The app installs an update only when its signature and checksum match, and
+only when it is newer than the one you have.
+
+Version 1.4.6 build 14 and older can't update themselves: install the new version once by hand, as
+on the first install (Mac: drag it to Applications and replace the old one; Windows and Linux: unpack
+it and run its `opengym-server-tray`). If the icon is already running, it hands over to the new one.
 
 ## Your data and backups
 
@@ -151,6 +157,17 @@ All four packages (Mac, Windows, Linux x64 and arm64) are built and tested by
 
 Tests: `cargo test --manifest-path app/Cargo.toml --features tray` and
 `node --test test/*.test.mjs`.
+
+## Releases
+
+`.github/workflows/release.yml` runs once a day. When openGym has a newer release, it starts
+`build.yml` for it with `release` on; that build publishes a release only if every test passes. To
+release by hand (a change to this app), run `build.yml` on `main` with `release` on.
+
+The release job signs `SHA256SUMS` with the `UPDATE_SIGNING_KEY` secret (an Ed25519 key in PEM). It
+refuses to sign unless that key matches `RELEASE_KEY_HEX` in `app/src/update.rs`, the public key
+every install trusts. Lost key: put a new public key in `app/src/update.rs` and a new secret; every
+install then needs one update by hand.
 
 ## Licence
 

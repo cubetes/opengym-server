@@ -356,6 +356,15 @@ mod tests {
     }
 
     #[test]
+    fn openssl_signature_accepted() {
+        // Made once with `openssl pkeyutl -sign -rawin`, as the release job signs (a throwaway key).
+        let key = unhex("ca2e4803d5d8550fe8988b44c56e1975dae91d2eb6f158d6e46cec565ef506d6").unwrap();
+        let sig = unhex("ec55beb74f11abacc3be8da412693da3e67c68d83af5f9992762227819b1d6c78b3571546954f5c7f573fff6fb39f6b51f3591a90eaf0d59129478fa5c4f8c0a").unwrap();
+        let sums = b"e0ce1a7f3f76d7bfda0ffdae6e0226aa63b3009c4c4a770c321876aecad0a6c1  openGym-Server-1.4.7-15-linux-x64.tar.gz\n";
+        assert_eq!(verify(&key, sums, &sig, "openGym-Server-1.4.7-15-linux-x64.tar.gz", &sha(b"pkg")), Ok(()));
+    }
+
+    #[test]
     fn shipped_key_is_32_bytes() {
         assert_eq!(unhex(RELEASE_KEY_HEX).unwrap().len(), 32);
         assert_eq!(unhex("0g"), None);

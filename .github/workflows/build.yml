@@ -1,4 +1,5 @@
-# Builds and tests openGym Server on every system it ships for. Nothing is published from here.
+# Builds and tests openGym Server on every system it ships for. With `release` on (by hand, or from
+# release.yml), a signed release is published once every test has passed.
 name: build
 
 on:
@@ -9,6 +10,10 @@ on:
       tag:
         description: openGym tag to build (default build/OPENGYM_TAG)
         required: false
+      release:
+        description: Publish a signed release when every test passes
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -269,3 +274,58 @@ jobs:
           [ ! -e "$HOME/.local/bin/opengym-server" ] || { echo "the command link is still there"; exit 1; }
           for _ in $(seq 10); do pgrep -fl "$ROOT" || exit 0; sleep 1; done
           echo "still running"; exit 1
+
+  # Publishes what the jobs above tested: the four packages, SHA256SUMS and its Ed25519 signature,
+  # which the app checks before it installs an update. Only from main, only when everything passed.
+  release:
+    needs: [prepare, package, e2e, systemd]
+    if: inputs.release && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: out
+      - name: Checksums
+        run: |
+          [ "$(find out -type f | wc -l)" -eq 4 ] || { ls -l out; echo "::error::Expected the 4 packages."; exit 1; }
+          (cd out && sha256sum -- * > ../SHA256SUMS) && mv SHA256SUMS out/ && cat out/SHA256SUMS
+      - name: Sign
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          umask 077
+          KEY="$RUNNER_TEMP/key.pem"
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY"
+          # The app trusts only the key compiled into it: refuse to sign with any other.
+          WANT=$(sed -n 's/^pub const RELEASE_KEY_HEX: &str = "\([0-9a-f]\{64\}\)";$/\1/p' app/src/update.rs)
+          HAVE=$(openssl pkey -in "$KEY" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          { [ -n "$WANT" ] && [ "$HAVE" = "$WANT" ]; } || { echo "::error::The signing key doesn't match RELEASE_KEY_HEX in app/src/update.rs."; exit 1; }
+          openssl pkeyutl -sign -inkey "$KEY" -rawin -in out/SHA256SUMS -out out/SHA256SUMS.sig
+          [ "$(wc -c < out/SHA256SUMS.sig)" -eq 64 ] || { echo "::error::The signature isn't 64 bytes."; exit 1; }
+          openssl pkey -in "$KEY" -pubout > "$RUNNER_TEMP/pub.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/pub.pem" -rawin -in out/SHA256SUMS -sigfile out/SHA256SUMS.sig
+      - name: Publish
+        run: |
+          # The release is named after the packages, so the app always finds its own file in it.
+          BUILD=$(find out -name '*-linux-x64.tar.gz' -exec basename {} \; | sed -n 's/^openGym-Server-\(.*\)-linux-x64\.tar\.gz$/\1/p')
+          VERSION=${BUILD%-*}
+          [ "$BUILD" = "$VERSION-$GITHUB_RUN_NUMBER" ] || { echo "::error::Unexpected package name: $BUILD"; exit 1; }
+          sed -e "s/{VERSION}/$VERSION/g" -e "s/{BUILD}/$BUILD/g" build/release-notes.md > "$RUNNER_TEMP/notes.md"
+          gh release create "v$BUILD" out/* --target "$GITHUB_SHA" --title "openGym Server $VERSION (build $GITHUB_RUN_NUMBER)" --notes-file "$RUNNER_TEMP/notes.md" --latest
+      # So tomorrow's check in release.yml is quiet. A push with this token starts no new build.
+      - name: Remember the openGym version
+        run: |
+          git fetch -q origin main && git checkout -q -B main origin/main
+          [ "$(cat build/OPENGYM_TAG)" = "$TAG" ] && exit 0
+          echo "$TAG" > build/OPENGYM_TAG
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "Build openGym ${TAG#v}"
+          git push -q origin main
