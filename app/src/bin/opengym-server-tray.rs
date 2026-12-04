@@ -80,8 +80,9 @@ fn menu_texts(s: &Status, phone: &PhoneStatus, today: &str, now: u64) -> Texts {
 
 /// RGBA, `size`×`size`: the logo's green pixels (the dumbbell) fitted in, the rest transparent, and
 /// a status mark bottom right — filled (up), half (partial) or a ring (down), so it still reads as a
-/// macOS template image, which keeps only the shape. None = no mark (still checking).
-fn icon_rgba(logo: Option<(&[u8], u32, u32)>, size: u32, state: Option<State>) -> Vec<u8> {
+/// macOS template image, which keeps only the shape. None = no mark (still checking). `update`: an
+/// update is ready to install, shown as an up arrow bottom left.
+fn icon_rgba(logo: Option<(&[u8], u32, u32)>, size: u32, state: Option<State>, update: bool) -> Vec<u8> {
     let n = size as usize;
     let mut out = vec![0u8; n * n * 4];
     if let Some((px, w, h)) = logo {
@@ -132,7 +133,38 @@ fn icon_rgba(logo: Option<(&[u8], u32, u32)>, size: u32, state: Option<State>) -
     if let Some(state) = state {
         mark(&mut out, size, state);
     }
+    if update {
+        update_mark(&mut out, size);
+    }
     out
+}
+
+/// An update is ready: an up arrow bottom left, opposite the status mark, blue where colour shows.
+fn update_mark(out: &mut [u8], size: u32) {
+    let s = size as f64;
+    let (r, gap) = (s / 5.0, s / 16.0);
+    let (cx, cy) = (r, s - r);
+    let cover = |inside: f64| (inside + 0.5).clamp(0.0, 1.0);
+    // How far a point is inside the head: the least of its distances to the three sides.
+    let (hw, top, base) = (r * 0.95, cy - r, cy);
+    let slant = ((base - top).powi(2) + hw * hw).sqrt();
+    for y in 0..size {
+        for x in 0..size {
+            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+            let i = ((y * size + x) * 4) as usize;
+            let (dx, dy) = (px - cx, py - cy);
+            out[i + 3] = (out[i + 3] as f64 * (1.0 - cover(r + gap - (dx * dx + dy * dy).sqrt()))) as u8;
+            // Head: inside below the two slanted sides and above the base.
+            let side = ((py - top) * hw - dx.abs() * (base - top)) / slant;
+            let head = cover((base - py).min(side));
+            let shaft = cover((s / 11.0 - dx.abs()).min(cy + r - py).min(py - (base - 1.0)));
+            let a = head.max(shaft);
+            if a > 0.0 {
+                out[i..i + 3].copy_from_slice(&[10, 132, 255]);
+                out[i + 3] = (a * 255.0).round() as u8;
+            }
+        }
+    }
 }
 
 fn mark(out: &mut [u8], size: u32, state: State) {
@@ -618,8 +650,8 @@ fn main() {
     let update_at = if linux { 6 } else { 4 };
 
     let logo = load_logo(&q.server().join("dist").join("icon-180.png"));
-    let icon = move |state| {
-        let rgba = icon_rgba(logo.as_ref().map(|(px, w, h)| (px.as_slice(), *w, *h)), ICON_SIZE, state);
+    let icon = move |state, update| {
+        let rgba = icon_rgba(logo.as_ref().map(|(px, w, h)| (px.as_slice(), *w, *h)), ICON_SIZE, state, update);
         Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).expect("icon")
     };
 
@@ -659,9 +691,9 @@ fn main() {
             Event::NewEvents(StartCause::Init) => {
                 let b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_menu_on_left_click(false).with_tooltip("openGym Server");
                 #[cfg(target_os = "macos")]
-                let t = b.with_icon_templated(icon(None)).build();
+                let t = b.with_icon_templated(icon(None, false)).build();
                 #[cfg(not(target_os = "macos"))]
-                let t = b.with_icon(icon(None)).build();
+                let t = b.with_icon(icon(None, false)).build();
                 match t {
                     Ok(t) => tray = Some(t),
                     Err(e) => {
@@ -711,13 +743,15 @@ fn main() {
                     (None, true) => update_shown = menu.remove(&update_i).is_err(),
                     (None, false) => {}
                 }
-                if let Some(tray) = tray.as_ref().filter(|_| shown_state != Some(seen.status.state)) {
-                    shown_state = Some(seen.status.state);
+                let shown = (seen.status.state, seen.status.update_ready);
+                if let Some(tray) = tray.as_ref().filter(|_| shown_state != Some(shown)) {
+                    shown_state = Some(shown);
                     #[cfg(target_os = "macos")]
-                    let _ = tray.set_icon_templated(Some(icon(shown_state)));
+                    let _ = tray.set_icon_templated(Some(icon(Some(shown.0), shown.1)));
                     #[cfg(not(target_os = "macos"))]
-                    let _ = tray.set_icon(Some(icon(shown_state)));
-                    let _ = tray.set_tooltip(Some(format!("openGym Server: {}", state_text(seen.status.state))));
+                    let _ = tray.set_icon(Some(icon(Some(shown.0), shown.1)));
+                    let ready = if shown.1 { " · update ready to install" } else { "" };
+                    let _ = tray.set_tooltip(Some(format!("openGym Server: {}{ready}", state_text(shown.0))));
                 }
                 last = Some(seen);
                 if let Some(w) = &panel_win {
@@ -1047,7 +1081,7 @@ mod tests {
     #[test]
     fn icon_keeps_dumbbell_pixels() {
         let src = logo();
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Up));
+        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Up), false);
         assert_eq!(img.len(), 32 * 32 * 4);
         // The bar, scaled 2× to 32×8 (rows 5.6..13.6), keeps its colour; the dark rest is gone.
         assert_eq!(at(&img, 32, 2, 9), [160, 230, 60, 255]);
@@ -1058,21 +1092,28 @@ mod tests {
         assert_eq!(dot[3], 255);
         assert!(dot[1] > dot[0], "green dot: {dot:?}");
         // Down: a red ring, empty in the middle.
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Down));
+        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Down), false);
         assert_eq!(at(&img, 32, 25, 25)[3], 0);
         let ring = at(&img, 32, 25, 20);
         assert_eq!(ring[3], 255);
         assert!(ring[0] > 200 && ring[1] < 100, "red ring: {ring:?}");
         // Partial: the left half filled, the right half empty.
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Partial));
+        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Partial), false);
         assert_eq!(at(&img, 32, 23, 25)[3], 255);
         assert_eq!(at(&img, 32, 28, 25)[3], 0);
         // No logo file: just the mark; still checking: just the dumbbell.
-        let img = icon_rgba(None, 64, Some(State::Up));
+        let img = icon_rgba(None, 64, Some(State::Up), false);
         assert_eq!(at(&img, 64, 4, 32)[3], 0);
         assert_eq!(at(&img, 64, 51, 51)[3], 255);
-        let img = icon_rgba(Some((&src, 20, 20)), 32, None);
+        let img = icon_rgba(Some((&src, 20, 20)), 32, None, false);
         assert_eq!(at(&img, 32, 24, 9), [160, 230, 60, 255]);
+        assert_eq!(at(&img, 32, 6, 29)[3], 0);
+        // An update ready: a blue up arrow bottom left (head and shaft), the status mark kept.
+        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Up), true);
+        assert_eq!(at(&img, 32, 6, 22), [10, 132, 255, 255]);
+        assert_eq!(at(&img, 32, 6, 29), [10, 132, 255, 255]);
+        assert_eq!(at(&img, 32, 1, 29)[3], 0, "beside the shaft: empty");
+        assert_eq!(at(&img, 32, 25, 25)[3], 255);
     }
 
     #[test]
