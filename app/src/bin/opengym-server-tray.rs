@@ -6,9 +6,10 @@ use opengym_server::paths::Paths;
 use opengym_server::status::{self, State, Status};
 use opengym_server::steps::{Flow, FlowState, StepState};
 use opengym_server::tailscale::{self, PhoneStatus};
-use opengym_server::{autostart, cmd, flows, media, page, panel, settings};
+use opengym_server::{autostart, cmd, flows, media, page, panel, settings, update};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tao::dpi::{LogicalPosition, LogicalSize};
@@ -23,7 +24,6 @@ const PANEL_W: f64 = 320.0;
 const SETTINGS_HTML: &str = include_str!("../../assets/settings.html");
 const SETTINGS_W: f64 = 480.0;
 
-const RELEASES: &str = "https://github.com/cubetes/opengym-server/releases";
 const PHONE_HELP: &str = "https://github.com/cubetes/opengym-server#phone-access";
 const REFRESH: Duration = Duration::from_secs(30);
 // A restart or a wake from sleep takes a few seconds; don't alert on those.
@@ -74,7 +74,7 @@ fn menu_texts(s: &Status, phone: &PhoneStatus, today: &str, now: u64) -> Texts {
         version: format!("Version {} · Unofficial server", status::version_label(s)),
         activity: format!("{sync} · {backup}"),
         phone,
-        update: s.update.as_ref().map(|u| format!("Update available: {u} …")),
+        update: s.update.as_deref().filter(|_| s.update_ready).map(|u| format!("Install update {}…", u.split('-').next().unwrap_or(u))),
     }
 }
 
@@ -488,10 +488,28 @@ fn panel_script(seen: Option<&Seen>, busy: Option<&str>) -> String {
     format!("render({}, {extra})", serde_json::to_string(&p).expect("panel state is JSON"))
 }
 
-/// Every 30 s (or when poked): status, alerts, hand-over, phone; sent to the event loop.
+/// Downloads and checks the newest release in the background; the next look shows it ready.
+fn download_update(p: &Paths, downloading: &Arc<AtomicBool>) {
+    downloading.store(true, Ordering::SeqCst);
+    let (p, downloading) = (p.clone(), downloading.clone());
+    std::thread::spawn(move || {
+        let key = update::unhex(update::RELEASE_KEY_HEX).expect("the release key is hex");
+        match update::latest() {
+            Some(r) => match update::stage(&p, &r, &key) {
+                Ok(()) => eprintln!("Update {} downloaded and checked.", r.build),
+                Err(e) => eprintln!("{e}"),
+            },
+            None => eprintln!("Couldn't look up the newest release."),
+        }
+        downloading.store(false, Ordering::SeqCst);
+    });
+}
+
+/// Every 30 s (or when poked): status, alerts, hand-over, phone, updates; sent to the event loop.
 fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>) {
     let ours = read_trim(&p.resources.join("build.txt"));
     let (mut bad_since, mut alerted, mut new_since, mut handover_failed) = (None, false, None, false);
+    let (downloading, mut tried_at) = (Arc::new(AtomicBool::new(false)), None);
     loop {
         let now = unix_now();
         let (since, go) = handover(ours.as_deref(), read_trim(&flows::installed_resources(&p).join("build.txt")).as_deref(), new_since, now);
@@ -504,7 +522,14 @@ fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>
             handover_failed = true;
             notify("The updated openGym icon didn't start, so this one stays. Its reason is in tray.log.");
         }
+        if !downloading.load(Ordering::SeqCst) && update::stale(&p.root, ours.as_deref()) {
+            let _ = fs::remove_dir_all(p.root.join("update")); // Windows: a file in use is retried next round
+        }
         let status = status::read(&q);
+        if !downloading.load(Ordering::SeqCst) && update::should_download(status.update.as_deref(), status.update_ready, tried_at, now) {
+            tried_at = Some(now);
+            download_update(&p, &downloading);
+        }
         let ok = status.state == State::Up;
         let (b, a, fire) = next_alert(bad_since, alerted, ok, now);
         (bad_since, alerted) = (b, a);
@@ -810,7 +835,8 @@ fn main() {
         // The menu's items and the panel's buttons: the same actions.
         let Some(a) = action else { return };
         match a.as_str() {
-            "panel" => match panel_win.as_mut() {
+            // The menu's "Install update…" opens the panel, where the question is asked.
+            "panel" | "update" => match panel_win.as_mut() {
                 Some(w) => leave(w, &proxy),
                 None => match show_panel(target, None, &proxy) {
                     Ok(w) => panel_win = Some(w),
@@ -825,7 +851,14 @@ fn main() {
                 Some(PhoneStatus::On(address)) => open(address),
                 _ => open(PHONE_HELP),
             },
-            "update" => open(RELEASES),
+            "install" => match update::start_install(&p) {
+                // The downloaded copy waits for this icon to quit, installs, then starts the new icon.
+                Ok(()) => *control_flow = ControlFlow::Exit,
+                Err(e) => {
+                    notify(&e);
+                    open(update::RELEASES);
+                }
+            },
             "restart" | "start" => {
                 let start = a == "start";
                 busy = Some(if start { "Starting…" } else { "Restarting…" });
@@ -975,12 +1008,14 @@ mod tests {
             }
         );
         let mut s = status(State::Partial);
-        (s.last_sync, s.last_backup, s.update) = (None, Some("2026-11-20".into()), Some("1.4.6".into()));
+        (s.last_sync, s.last_backup, s.update) = (None, Some("2026-11-20".into()), Some("1.4.6-15".into()));
         let t = menu_texts(&s, &PhoneStatus::On("https://h.tail.ts.net".into()), "2026-11-29", now);
         assert_eq!(t.status, "◐ openGym is partly running");
         assert_eq!(t.activity, "No sync yet · Last backup 2026-11-20");
         assert_eq!(t.phone, "Phone: h.tail.ts.net");
-        assert_eq!(t.update.as_deref(), Some("Update available: 1.4.6 …"));
+        assert_eq!(t.update, None, "not downloaded yet");
+        s.update_ready = true;
+        assert_eq!(menu_texts(&s, &PhoneStatus::Ready, "2026-11-29", now).update.as_deref(), Some("Install update 1.4.6…"));
         let mut s = status(State::Down);
         s.last_backup = None;
         let t = menu_texts(&s, &PhoneStatus::On("https://h.tail.ts.net:8443".into()), "2026-11-29", now);

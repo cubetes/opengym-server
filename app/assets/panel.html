@@ -180,7 +180,7 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
       <p id="ask">Restart now? openGym is unreachable for a few seconds.</p>
       <div class="row2">
         <button type="button" class="second" id="cancel" aria-describedby="ask">Cancel</button>
-        <button type="button" class="main" id="restart-now" style="flex: 1 1 0" aria-describedby="ask">Restart</button>
+        <button type="button" class="main" id="confirm-now" style="flex: 1 1 0" aria-describedby="ask">Restart</button>
       </div>
     </div>
   </div>
@@ -192,7 +192,12 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
 </main>
 <script>
 'use strict'
-const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall', 'settings']
+const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'install', 'quit', 'uninstall', 'settings']
+// The actions that ask first: the question and its button.
+const QUESTIONS = {
+  restart: [() => 'Restart now? openGym is unreachable for a few seconds.', 'Restart'],
+  install: [(v) => `Install ${v} now? openGym can't be reached for about a minute.`, 'Install now'],
+}
 const ICON = {
   sync: 'M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4',
   backup: 'M3 5h18v4H3zM5 9v10h14V9M10 13h4',
@@ -237,19 +242,26 @@ function fill(button, b, size) {
 function text(el, v) { if (el.textContent !== v) el.textContent = v }
 
 let opener = null
+let asking = null
+function updateRow(s) { return s && s.rows.find((r) => r.key === 'update') }
 function press(id, from) {
   if (!HANDLED.includes(id)) return
-  if (id === 'restart') return askRestart(from)
+  if (QUESTIONS[id]) return ask(id, from)
   send(id)
 }
 
-function askRestart(from) {
+function ask(what, from) {
+  const [question, answer] = QUESTIONS[what]
+  asking = what
   opener = from
+  text($('ask'), question((updateRow(prev) || {}).value))
+  text($('confirm-now'), answer)
   root.classList.add('confirming')
-  $('restart-now').focus()
+  $('confirm-now').focus()
   size()
 }
-function cancelRestart() {
+function cancelAsk() {
+  asking = null
   root.classList.remove('confirming')
   ;(opener && opener.isConnected && opener.offsetParent ? opener : $('main')).focus()
   size()
@@ -329,7 +341,9 @@ window.render = function (s, extra) {
     fill(el, b, 13)
     return el
   }))
-  if (kindChanged && root.classList.contains('confirming') && s.kind !== 'warn') root.classList.remove('confirming')
+  // The question no longer fits what is shown: a restart once it's back up, an update that's gone.
+  if (asking === 'restart' && kindChanged && s.kind !== 'warn') cancelAsk()
+  if (asking === 'install' && !updateRow(s)) cancelAsk()
 
   if (!prev) {
     root.classList.add('shown')
@@ -350,8 +364,8 @@ window.leave = function () {
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button')
   if (!b) return
-  if (b.id === 'cancel') return cancelRestart()
-  if (b.id === 'restart-now') { root.classList.remove('confirming'); send('restart'); return }
+  if (b.id === 'cancel') return cancelAsk()
+  if (b.id === 'confirm-now') { root.classList.remove('confirming'); send(asking); asking = null; return }
   press(b.dataset.action, b)
 })
 
@@ -360,16 +374,16 @@ function buttons() {
 }
 
 document.addEventListener('keydown', (e) => {
-  // A held Enter must not answer the restart question it just opened.
+  // A held Enter must not answer the question it just opened.
   if (e.key === 'Enter' && e.repeat) return e.preventDefault()
   if (!['Shift', 'Control', 'Alt', 'Meta', 'Escape'].includes(e.key)) root.classList.add('kbd')
   if (e.key === 'Escape') {
-    if (root.classList.contains('confirming')) return cancelRestart()
+    if (root.classList.contains('confirming')) return cancelAsk()
     return window.leave()
   }
   if (e.key === 'Enter' && !(document.activeElement instanceof HTMLButtonElement)) {
     e.preventDefault()
-    ;(root.classList.contains('confirming') ? $('restart-now') : $('main')).click()
+    ;(root.classList.contains('confirming') ? $('confirm-now') : $('main')).click()
     return
   }
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]
@@ -402,7 +416,7 @@ if (location.hash === '#demo') {
   const b = (id, label) => ({ id, label })
   const states = [
     { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('3 minutes ago', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
-    { kind: 'warn', title: 'Partly running', sub: 'The web page stopped answering at 12:31', rows: rows('3 minutes ago', 'Today', { key: 'phone', label: 'Phone', value: 'Off', action: b('phone', 'Turn on…') }, [{ key: 'update', label: 'Update', value: '1.4.6', action: b('update', 'Update…') }]), main: b('restart', 'Restart the server…'), second: [b('open', 'Open openGym'), b('log', 'Show log')] },
+    { kind: 'warn', title: 'Partly running', sub: 'The web page stopped answering at 12:31', rows: rows('3 minutes ago', 'Today', { key: 'phone', label: 'Phone', value: 'Off', action: b('phone', 'Turn on…') }, [{ key: 'update', label: 'Update', value: '1.4.7', action: b('install', 'Install…') }]), main: b('restart', 'Restart the server…'), second: [b('open', 'Open openGym'), b('log', 'Show log')] },
     { kind: 'down', title: 'Offline', sub: 'Stopped at 12:40 · it retries by itself', rows: rows('2 hours ago', '2026-11-28', { key: 'phone', label: 'Phone', value: 'Unreachable while offline', action: null }), main: b('start', 'Start server'), second: [b('log', 'Show log'), b('open', 'Open openGym')] },
     { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('just now', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
   ]

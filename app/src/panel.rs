@@ -5,7 +5,7 @@ use serde::Serialize;
 
 #[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct Button {
-    /// The action the page sends back: open, restart, start, log, phone, update, quit, uninstall.
+    /// The action the page sends back: open, restart, start, log, phone, install, quit, uninstall.
     pub id: &'static str,
     pub label: String,
 }
@@ -58,8 +58,9 @@ pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u6
         row("backup", "Last backup", s.last_backup.as_deref().map_or("None yet".into(), |d| if d == today { "Today".into() } else { d.to_string() }), None),
         row("phone", "Phone", phone_row.0, phone_row.1),
     ];
-    if let Some(u) = &s.update {
-        rows.push(row("update", "Update", u.clone(), Some(button("update", "Update…"))));
+    // Offered once it is downloaded and checked; the build's run number is left out.
+    if let Some(u) = s.update.as_deref().filter(|_| s.update_ready) {
+        rows.push(row("update", "Update", u.split('-').next().unwrap_or(u).into(), Some(button("install", "Install…"))));
     }
     rows.push(row("version", "Version", format!("{} · unofficial", status::version_label(s)), None));
     let at = |text: &str| bad_since.map_or(text.to_string(), |t| format!("{text} at {}", clock(t)));
@@ -152,12 +153,16 @@ mod tests {
     #[test]
     fn rows_with_actions() {
         let mut s = status(State::Up);
-        s.update = Some("1.4.6".into());
+        s.update = Some("1.4.6-15".into());
         s.last_sync = None;
         s.last_backup = Some("2026-11-20".into());
+        // Not downloaded yet: nothing to offer.
+        let p = panel_state(Some(&s), &PhoneStatus::Ready, None, "2026-11-29", NOW);
+        assert!(p.rows.iter().all(|r| r.key != "update"), "{:?}", p.rows);
+        s.update_ready = true;
         let p = panel_state(Some(&s), &PhoneStatus::Ready, None, "2026-11-29", NOW);
         assert_eq!((row(&p, "phone").value.as_str(), &row(&p, "phone").action), ("Off", &Some(b("phone", "Turn on…"))));
-        assert_eq!((row(&p, "update").value.as_str(), &row(&p, "update").action), ("1.4.6", &Some(b("update", "Update…"))));
+        assert_eq!((row(&p, "update").value.as_str(), &row(&p, "update").action), ("1.4.6", &Some(b("install", "Install…"))));
         let keys: Vec<&str> = p.rows.iter().map(|r| r.key).collect();
         assert_eq!(keys, ["sync", "backup", "phone", "update", "version"]);
         assert_eq!(row(&p, "sync").value, "None yet");

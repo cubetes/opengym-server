@@ -8,7 +8,7 @@ const html = readFileSync(new URL('../app/assets/panel.html', import.meta.url), 
 const script = html.slice(html.indexOf('<script>'), html.lastIndexOf('</script>'))
 
 test('every action the tray can send has a handler', () => {
-  for (const id of ['open', 'restart', 'start', 'log', 'phone', 'update', 'quit', 'uninstall', 'settings']) {
+  for (const id of ['open', 'restart', 'start', 'log', 'phone', 'install', 'quit', 'uninstall', 'settings']) {
     assert.match(script, new RegExp(`['"]${id}['"]`), `no handling of "${id}"`)
   }
 })
@@ -25,11 +25,14 @@ test('no move lasts more than 400 ms', () => {
   for (const d of durations) assert.ok(d <= 400, `${d}ms is too slow`)
 })
 
-test('Enter presses the focused button, so Restart still asks first', () => {
+test('Enter presses the focused button, so Restart and Install still ask first', () => {
   assert.match(script, /key\s*===\s*['"]Enter['"]/)
   assert.match(html, /Restart now\?/)
-  // Only the confirm's own button sends "restart".
-  assert.equal((script.match(/send\(['"]restart['"]\)/g) || []).length, 1)
+  assert.match(html, /Install \$\{v\} now\? openGym can't be reached for about a minute\./)
+  assert.match(html, /Install now/)
+  // Only the confirm's own button sends what was asked.
+  assert.equal((script.match(/send\(asking\)/g) || []).length, 1)
+  assert.doesNotMatch(script, /send\(['"](restart|install)['"]\)/)
 })
 
 test('the window is sized from the layout height, never a mid-animation (scaled) one, and never scrolls', () => {
@@ -49,7 +52,7 @@ test('a held Enter never answers the restart question it opened', () => {
 })
 
 test('screen readers: the restart buttons carry the question, row buttons name their row', () => {
-  assert.match(html, /id="restart-now"[^>]*aria-describedby="ask"/)
+  assert.match(html, /id="confirm-now"[^>]*aria-describedby="ask"/)
   assert.match(html, /id="ask"/)
   assert.match(script, /aria-label', `\$\{r\.action\.label\} \(\$\{r\.label\}\)`/)
 })
