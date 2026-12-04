@@ -1,8 +1,12 @@
 // This app's own releases: find the newest, check its signature, download, stage, install.
 use crate::settings::is_newer;
+use crate::cmd;
+use crate::paths::Paths;
 use serde_json::Value;
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const LATEST: &str = "https://api.github.com/repos/cubetes/opengym-server/releases/latest";
 
@@ -107,6 +111,127 @@ pub(crate) fn sha256_file(f: &Path) -> io::Result<Vec<u8>> {
             0 => return Ok(ctx.finish().as_ref().to_vec()),
             n => ctx.update(&buf[..n]),
         }
+    }
+}
+
+/// Downloads a release into `<root>/update/`, checks it (signature, then checksum), unpacks it into
+/// `update/<build>/` and writes `update/ready` last. Any failure leaves no `update/` at all.
+pub fn stage(p: &Paths, r: &Release, key: &[u8]) -> Result<(), String> {
+    let dir = p.root.join("update");
+    let _ = fs::remove_dir_all(&dir);
+    let result = stage_into(&dir, r, key);
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&dir);
+    }
+    result
+}
+
+const NET: &str = "Couldn't download the update. It tries again within a day.";
+
+fn stage_into(dir: &Path, r: &Release, key: &[u8]) -> Result<(), String> {
+    let saving = |e: io::Error| format!("Couldn't save the update: {e}");
+    fs::create_dir_all(dir).map_err(saving)?;
+    let agent: ureq::Agent =
+        ureq::Agent::config_builder().timeout_connect(Some(Duration::from_secs(20))).timeout_global(Some(Duration::from_secs(3600))).build().into();
+    let small = |url: &str| agent.get(url).call().ok().and_then(|mut a| a.body_mut().read_to_vec().ok()).ok_or(NET.to_string());
+    let (sums, sig) = (small(&r.sums)?, small(&r.sig)?);
+    let pkg = dir.join(&r.file);
+    // Streamed: ureq's read_to_vec stops at 10 MB.
+    let mut body = agent.get(&r.package).call().map_err(|_| NET.to_string())?.into_body().into_reader();
+    io::copy(&mut body, &mut fs::File::create(&pkg).map_err(saving)?).map_err(|_| NET.to_string())?;
+    verify(key, &sums, &sig, &r.file, &sha256_file(&pkg).map_err(saving)?)?;
+    let into = dir.join(&r.build);
+    unpack(&pkg, &into)?;
+    let found = fs::read_to_string(staged_resources(&into, &r.target).join("build.txt")).unwrap_or_default();
+    if found.trim() != r.build {
+        return Err(format!("The update's files aren't build {}, so they weren't used.", r.build));
+    }
+    fs::remove_file(&pkg).map_err(saving)?;
+    fs::write(dir.join("ready"), &r.build).map_err(saving)
+}
+
+fn unpack(pkg: &Path, into: &Path) -> Result<(), String> {
+    let bad = || "Couldn't unpack the update.".to_string();
+    fs::create_dir_all(into).map_err(|_| bad())?;
+    let name = pkg.to_string_lossy();
+    let run = |prog: &Path, args: &[&str]| cmd::capture(prog, args, Duration::from_secs(300)).is_some_and(|(ok, _)| ok);
+    let (pkg_s, into_s) = (pkg.to_string_lossy(), into.to_string_lossy());
+    if name.ends_with(".tar.gz") {
+        let f = fs::File::open(pkg).map_err(|_| bad())?;
+        // tar's unpack keeps every entry inside `into` (no "..", no absolute paths).
+        tar::Archive::new(flate2::read::GzDecoder::new(f)).unpack(into).map_err(|_| bad())
+    } else if name.ends_with(".zip") {
+        // Windows' own tar reads zip files; Git's tar on PATH can't.
+        let tar = PathBuf::from(std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into())).join("System32").join("tar.exe");
+        run(&tar, &["-xf", &pkg_s, "-C", &into_s]).then_some(()).ok_or_else(bad)
+    } else if name.ends_with(".dmg") {
+        let mnt = into.join(".mnt");
+        let mnt_s = mnt.to_string_lossy();
+        if !run(Path::new("hdiutil"), &["attach", "-readonly", "-nobrowse", "-mountpoint", &mnt_s, &pkg_s]) {
+            return Err(bad());
+        }
+        let app = format!("{mnt_s}/openGym Server.app");
+        let copied = run(Path::new("ditto"), &[&app, &format!("{into_s}/openGym Server.app")]);
+        run(Path::new("hdiutil"), &["detach", &mnt_s]);
+        let _ = fs::remove_dir(&mnt);
+        copied.then_some(()).ok_or_else(bad)
+    } else {
+        Err(bad())
+    }
+}
+
+/// Where a package's resources are once unpacked into `dir`.
+pub fn staged_resources(dir: &Path, target: &str) -> PathBuf {
+    match target {
+        "macos-arm64" => dir.join("openGym Server.app").join("Contents").join("Resources"),
+        "windows-x64" => dir.join("openGym Server"),
+        _ => dir.join("opengym-server"),
+    }
+}
+
+/// The waiting copy's paths: same data folder, its own resources.
+pub fn staged(p: &Paths) -> Option<Paths> {
+    let b = ready(&p.root)?;
+    let q = Paths { resources: staged_resources(&p.root.join("update").join(b), target()), ..p.clone() };
+    q.exe("opengym-server").is_file().then_some(q)
+}
+
+/// Running from a downloaded update, not from the installed app.
+pub fn is_staged(p: &Paths) -> bool {
+    p.resources.starts_with(p.root.join("update"))
+}
+
+/// `update/` holds nothing worth keeping: a broken download, or a build that isn't newer than ours.
+pub fn stale(root: &Path, ours: Option<&str>) -> bool {
+    root.join("update").exists() && ready(root).is_none_or(|r| !ours.is_some_and(|o| newer_build(&r, o)))
+}
+
+/// The install's folder can be swapped (its parent is writable).
+pub fn can_replace(install: &Path) -> bool {
+    let t = install.with_extension("new");
+    let _ = fs::remove_dir_all(&t);
+    fs::create_dir(&t).is_ok() && fs::remove_dir(&t).is_ok()
+}
+
+/// Starts the waiting copy's `update`, which waits for us to quit, installs and starts the new icon.
+pub fn start_install(p: &Paths) -> Result<(), String> {
+    let s = staged(p).ok_or("The downloaded update is gone. It downloads again within a day.")?;
+    if !can_replace(&p.install) {
+        let parent = p.install.parent().unwrap_or(&p.install);
+        return Err(format!("Can't replace the app in {}. Download the update from the releases page instead.", parent.display()));
+    }
+    let _ = fs::create_dir_all(&p.logs);
+    let pid = std::process::id().to_string();
+    cmd::spawn_detached(&s.exe("opengym-server"), &["update", "--then-icon", "--after", &pid], &p.logs.join("update.log"))
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't start the update: {e}"))
+}
+
+/// Waits until a process has ended, at most `limit`.
+pub fn wait_gone(pid: u32, limit: Duration) {
+    let t = Instant::now();
+    while cmd::pid_alive(pid) && t.elapsed() < limit {
+        std::thread::sleep(Duration::from_millis(200));
     }
 }
 
@@ -271,5 +396,183 @@ mod tests {
     #[test]
     fn target_is_a_release_name() {
         assert!(["macos-arm64", "windows-x64", "linux-x64", "linux-arm64"].contains(&target()));
+    }
+
+    // --- staging -------------------------------------------------------------------------------
+
+    use crate::paths::temp;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+
+    fn package(build: &str) -> Vec<u8> {
+        let mut b = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::default()));
+        let exe = format!("opengym-server/opengym-server{}", std::env::consts::EXE_SUFFIX);
+        for (path, data, mode) in [("opengym-server/build.txt", format!("{build}\n").into_bytes(), 0o644), (exe.as_str(), b"bin".to_vec(), 0o755)] {
+            let mut h = tar::Header::new_gnu();
+            h.set_path(path).unwrap();
+            h.set_size(data.len() as u64);
+            h.set_mode(mode);
+            h.set_cksum();
+            b.append(&h, data.as_slice()).unwrap();
+        }
+        b.into_inner().unwrap().finish().unwrap()
+    }
+
+    /// Serves /pkg (cut to `send` bytes), /SHA256SUMS and /SHA256SUMS.sig; returns the release.
+    fn serve(pkg: Vec<u8>, send: usize, signer: &Ed25519KeyPair) -> Release {
+        let file = "openGym-Server-9.9.9-1-linux-x64.tar.gz".to_string();
+        let sums = format!("{}  {file}\n", hex(&sha(&pkg))).into_bytes();
+        let sig = signer.sign(&sums).as_ref().to_vec();
+        let s = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", s.server_addr().to_ip().unwrap().port());
+        std::thread::spawn(move || {
+            for r in s.incoming_requests() {
+                let body = match r.url() {
+                    "/pkg" => pkg[..send].to_vec(),
+                    "/SHA256SUMS" => sums.clone(),
+                    "/SHA256SUMS.sig" => sig.clone(),
+                    _ => vec![],
+                };
+                let _ = r.respond(tiny_http::Response::from_data(body));
+            }
+        });
+        Release { build: "9.9.9-1".into(), target: "linux-x64".into(), file, package: format!("{base}/pkg"), sums: format!("{base}/SHA256SUMS"), sig: format!("{base}/SHA256SUMS.sig") }
+    }
+
+    fn staged_once(name: &str) -> (Paths, Result<(), String>) {
+        let p = temp(name);
+        let k = key();
+        let pkg = package("9.9.9-1");
+        let r = serve(pkg.clone(), pkg.len(), &k);
+        let res = stage(&p, &r, k.public_key().as_ref());
+        (p, res)
+    }
+
+    #[test]
+    fn stage_checks_then_marks_ready() {
+        let (p, res) = staged_once("stage-ok");
+        assert_eq!(res, Ok(()));
+        assert_eq!(ready(&p.root).as_deref(), Some("9.9.9-1"));
+        assert!(p.root.join("update/9.9.9-1/opengym-server/build.txt").is_file());
+        assert!(!p.root.join("update/openGym-Server-9.9.9-1-linux-x64.tar.gz").exists(), "package file left behind");
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn stage_refuses_bad_signature() {
+        let p = temp("stage-badsig");
+        let pkg = package("9.9.9-1");
+        let r = serve(pkg.clone(), pkg.len(), &key());
+        assert!(stage(&p, &r, key().public_key().as_ref()).is_err());
+        assert!(!p.root.join("update").exists());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn stage_cut_download_leaves_nothing() {
+        let p = temp("stage-cut");
+        let k = key();
+        let pkg = package("9.9.9-1");
+        let r = serve(pkg.clone(), pkg.len() / 2, &k);
+        assert!(stage(&p, &r, k.public_key().as_ref()).is_err());
+        assert!(!p.root.join("update").exists());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn stage_refuses_other_build() {
+        let p = temp("stage-other");
+        let k = key();
+        let pkg = package("9.9.9-2");
+        let r = serve(pkg.clone(), pkg.len(), &k);
+        assert!(stage(&p, &r, k.public_key().as_ref()).is_err());
+        assert_eq!(ready(&p.root), None);
+        assert!(!p.root.join("update").exists());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn staged_copy_found() {
+        let (p, res) = staged_once("stage-found");
+        res.unwrap();
+        let dir = p.root.join("update").join("9.9.9-1");
+        let q = Paths { resources: staged_resources(&dir, "linux-x64"), ..p.clone() };
+        assert_eq!(q.resources, dir.join("opengym-server"));
+        assert!(is_staged(&q) && !is_staged(&p));
+        #[cfg(target_os = "linux")]
+        assert_eq!(staged(&p), Some(q));
+        assert_eq!(staged_resources(&dir, "macos-arm64"), dir.join("openGym Server.app").join("Contents").join("Resources"));
+        assert_eq!(staged_resources(&dir, "windows-x64"), dir.join("openGym Server"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn stale_rules() {
+        let d = std::env::temp_dir().join(format!("ogs-stale-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        assert!(!stale(&d, Some("1.4.6-14")));
+        fs::create_dir_all(d.join("update")).unwrap();
+        assert!(stale(&d, Some("1.4.6-14")), "a folder without the marker is a broken download");
+        fs::write(d.join("update").join("ready"), "1.4.6-14").unwrap();
+        assert!(stale(&d, Some("1.4.6-14")), "already installed");
+        fs::write(d.join("update").join("ready"), "1.4.7-15").unwrap();
+        assert!(!stale(&d, Some("1.4.6-14")));
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn start_install_without_staged_copy() {
+        let p = temp("install-gone");
+        let e = start_install(&p).unwrap_err();
+        assert!(e.contains("gone"), "{e}");
+        assert!(!p.logs.join("update.log").exists());
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn can_replace_refuses_read_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("ogs-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("app")).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!can_replace(&d.join("app")));
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(can_replace(&d.join("app")));
+        assert!(!d.join("app.new").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wait_gone_returns_when_done() {
+        let log = std::env::temp_dir().join(format!("ogs-wait-{}.log", std::process::id()));
+        let pid = crate::cmd::spawn_detached(Path::new("sleep"), &["1"], &log).unwrap();
+        let t = std::time::Instant::now();
+        wait_gone(pid, Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(5));
+        let t = std::time::Instant::now();
+        wait_gone(pid, Duration::from_secs(30));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        let _ = fs::remove_file(log);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unpack_reads_a_dmg() {
+        let d = std::env::temp_dir().join(format!("ogs-dmg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let res = d.join("src").join("openGym Server.app").join("Contents").join("Resources");
+        fs::create_dir_all(&res).unwrap();
+        fs::write(res.join("build.txt"), "9.9.9-1\n").unwrap();
+        let dmg = d.join("p.dmg");
+        let (src, dmg_s) = (d.join("src").to_string_lossy().into_owned(), dmg.to_string_lossy().into_owned());
+        assert!(cmd::capture("hdiutil", &["create", "-quiet", "-srcfolder", &src, "-format", "ULFO", &dmg_s], Duration::from_secs(120)).unwrap().0);
+        unpack(&dmg, &d.join("out")).unwrap();
+        assert!(staged_resources(&d.join("out"), "macos-arm64").join("build.txt").is_file());
+        assert!(!d.join("out").join(".mnt").exists(), "still mounted");
+        fs::remove_dir_all(&d).unwrap();
     }
 }
