@@ -176,16 +176,20 @@ fn handover(ours: Option<&str>, disk: Option<&str>, since: Option<u64>, now: u64
 enum Start {
     Setup,
     Upgrade,
+    Nutrition,
     Media,
 }
 
-/// The flow the tray opens by itself at start, if any.
-fn first_flow(env: bool, setup_unfinished: bool, installed: Option<&str>, build: Option<&str>, media: bool) -> Option<Start> {
+/// The flow the tray opens by itself at start, if any. openNutrition's set-up follows set-up or an
+/// update (as its own flow, so openGym never waits on it), and comes before the exercise pictures.
+fn first_flow(env: bool, setup_unfinished: bool, installed: Option<&str>, build: Option<&str>, nutrition: bool, media: bool) -> Option<Start> {
     // Set-up writes the installed build last, so a build.txt without it means set-up never finished.
     if !env || setup_unfinished || (build.is_some() && installed.is_none()) {
         Some(Start::Setup)
     } else if build.is_some() && installed != build {
         Some(Start::Upgrade)
+    } else if nutrition {
+        Some(Start::Nutrition)
     } else {
         media.then_some(Start::Media)
     }
@@ -246,6 +250,8 @@ enum Ev {
     /// A start or restart the panel, menu or settings asked for has returned (with what went wrong).
     Done(Option<String>),
     Seen(Box<Seen>),
+    /// Set-up or an update finished: openNutrition's set-up, if it still needs one.
+    Nutrition,
     Quit,
 }
 
@@ -559,7 +565,7 @@ fn start_flow(p: &Paths, q: &Paths) -> Option<Start> {
     let wanted = fs::read_to_string(q.resources.join("media-source.txt")).ok().and_then(|t| media::media_source(&t)).map(|(_, tree)| tree);
     let media = media::media_needed(media::installed_media(q).as_deref(), wanted.as_deref());
     let (installed, build) = (read_trim(&p.root.join(".installed-build")), read_trim(&p.resources.join("build.txt")));
-    first_flow(p.env_file().exists(), setup_unfinished, installed.as_deref(), build.as_deref(), media)
+    first_flow(p.env_file().exists(), setup_unfinished, installed.as_deref(), build.as_deref(), flows::nutrition_needed(p), media)
 }
 
 /// The icon's messages go to tray.log however it was started: at login, by `open` after an
@@ -675,12 +681,28 @@ fn main() {
                 }
                 #[cfg(target_os = "macos")]
                 app_menu.init_for_nsapp();
-                let opened = match start_flow(&p, &q) {
+                let start = start_flow(&p, &q);
+                let opened = match start {
                     Some(Start::Setup) => show_flow(&mut current, flows::setup(&p, flows::Mode::Local), Some(p.env_file())),
                     Some(Start::Upgrade) => show_flow(&mut current, flows::upgrade(&p), Some(p.env_file())),
+                    Some(Start::Nutrition) => show_flow(&mut current, flows::nutrition(&p), Some(p.env_file())),
                     Some(Start::Media) => show_flow(&mut current, flows::media(&q), Some(q.env_file())),
                     None => None,
                 };
+                // Once set-up or the update is done, openNutrition's set-up follows.
+                if matches!(start, Some(Start::Setup | Start::Upgrade))
+                    && let Some(f) = opened.clone()
+                {
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        while self::busy(&f.state()) {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        if f.state().finished {
+                            let _ = proxy.send_event(Ev::Nutrition);
+                        }
+                    });
+                }
                 // Windows has no start entry for the server itself: the tray starts it.
                 if cfg!(windows) && opened.is_none() && q.env_file().exists() {
                     let q = q.clone();
@@ -851,6 +873,9 @@ fn main() {
                 action = named.iter().find(|(i, _)| i.id() == &e.id).map(|(_, a)| a.to_string());
             }
             Event::UserEvent(Ev::Quit) => *control_flow = ControlFlow::Exit,
+            Event::UserEvent(Ev::Nutrition) if flows::nutrition_needed(&p) => {
+                show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));
+            }
             _ => {}
         }
         // The menu's items and the panel's buttons: the same actions.
@@ -1052,13 +1077,14 @@ mod tests {
     #[test]
     fn start_up_and_alert_rules() {
         // Start-up flow.
-        assert_eq!(first_flow(false, false, None, Some("1.4.5-1"), false), Some(Start::Setup));
-        assert_eq!(first_flow(true, true, Some("1.4.5-1"), Some("1.4.5-1"), false), Some(Start::Setup));
-        assert_eq!(first_flow(true, false, None, Some("1.4.5-1"), false), Some(Start::Setup));
-        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.6-1"), true), Some(Start::Upgrade));
-        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), true), Some(Start::Media));
-        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), false), None);
-        assert_eq!(first_flow(true, false, None, None, false), None, "no build.txt (a dev build): no loop");
+        assert_eq!(first_flow(false, false, None, Some("1.4.5-1"), true, false), Some(Start::Setup));
+        assert_eq!(first_flow(true, true, Some("1.4.5-1"), Some("1.4.5-1"), true, false), Some(Start::Setup));
+        assert_eq!(first_flow(true, false, None, Some("1.4.5-1"), false, false), Some(Start::Setup));
+        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.6-1"), true, true), Some(Start::Upgrade), "openNutrition after the update");
+        assert_eq!(first_flow(true, false, Some("3.0.0-1"), Some("3.0.0-1"), true, true), Some(Start::Nutrition), "before the pictures");
+        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), false, true), Some(Start::Media));
+        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), false, false), None);
+        assert_eq!(first_flow(true, false, None, None, false, false), None, "no build.txt (a dev build): no loop");
         // Alerts: once after a minute down, once when back, nothing for a short blip.
         let (b, a, fire) = next_alert(None, false, false, 100);
         assert_eq!((b, a, fire), (Some(100), false, false));

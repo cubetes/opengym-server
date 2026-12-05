@@ -157,7 +157,9 @@ fn setup(p: &Paths, flags: &[&str]) -> i32 {
         }
     }
     let mode = mode.unwrap_or_else(|| Mode::default_for(Os::current(), &|k| std::env::var(k).ok()));
-    run_in_terminal(&flows::setup(p, mode), yes)
+    let code = run_in_terminal(&flows::setup(p, mode), yes);
+    // openNutrition's set-up is its own flow: openGym is ready even if it fails.
+    if code == 0 && flows::nutrition_needed(p) { run_in_terminal(&flows::nutrition(p), yes) } else { code }
 }
 
 /// `[]`, `--after <pid>` or `--then-icon --after <pid>`: (start the icon after, wait for this pid).
@@ -238,6 +240,11 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     if code != 0 {
         // Never leave the server stopped.
         let _ = autostart::start(&Paths { resources: flows::installed_resources(p), ..p.clone() });
+    }
+    // An icon that starts next sets openNutrition up itself; without one, it's done here. Its result
+    // doesn't fail the update: openGym is updated either way.
+    if code == 0 && !icon && !icon_was_up && flows::nutrition_needed(p) {
+        let _ = run_in_terminal(&flows::nutrition(p), false);
     }
     if icon {
         flows::start_icon(p);
