@@ -181,8 +181,10 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
         return 1;
     }
     // Started in a window of its own by `opengym-server update` on Windows: keep the result on screen.
-    // Over SSH nobody can press Enter there (the refusal below covers it; this is a second guard).
-    let own_window = cfg!(windows) && after.is_some() && !icon && std::env::var_os("SSH_CONNECTION").is_none();
+    // Only the window update_in_own_window opens carries this mark. 1.4.6's CLI also passes --after,
+    // but its update shares the user's own terminal, where an Enter prompt would take their input.
+    // Over SSH nobody can press Enter (the refusal below covers it; this is a second guard).
+    let own_window = cfg!(windows) && std::env::var_os(UPDATE_WINDOW).is_some() && !icon && std::env::var_os("SSH_CONNECTION").is_none();
     let finish = |code: i32| {
         if own_window {
             println!("{}", if code == 0 { "Done. Press Enter to close this window." } else { "Press Enter to close this window." });
@@ -293,6 +295,9 @@ fn newest_release(p: &Paths) -> Option<i32> {
     Some(c.status().map_or_else(|e| fail(&format!("Couldn't start the update: {e}")), |st| st.code().unwrap_or(1)))
 }
 
+/// Set on the update that runs in a window of its own (passed on by `start`).
+const UPDATE_WINDOW: &str = "OPENGYM_UPDATE_WINDOW";
+
 /// Windows can't move a folder whose program runs, so we quit and the downloaded copy's update
 /// waits for us. It runs in a window of its own (closing this one can't stop it halfway): `start`
 /// gives it its own console, which a child sharing our handles wouldn't get.
@@ -300,7 +305,7 @@ fn newest_release(p: &Paths) -> Option<i32> {
 fn update_in_own_window(p: &Paths, staged: &Paths) -> i32 {
     use std::os::windows::process::CommandExt;
     let line = format!("/C start \"openGym Server update\" \"{}\" update --after {}", staged.exe("opengym-server").display(), std::process::id());
-    match std::process::Command::new("cmd").raw_arg(line).current_dir(&p.root).status() {
+    match std::process::Command::new("cmd").raw_arg(line).env(UPDATE_WINDOW, "1").current_dir(&p.root).status() {
         Ok(st) if st.success() => {
             println!("The update continues in a new window. Check there that it finishes.");
             0
