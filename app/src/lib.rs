@@ -11,4 +11,6 @@ pub mod status;
 pub mod steps;
 pub mod supervisor;
 pub mod tailscale;
+#[cfg(feature = "tray")]
+pub mod tray_art;
 pub mod update;

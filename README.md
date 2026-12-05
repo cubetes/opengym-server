@@ -152,6 +152,10 @@ them gone.
 Mac: `build/build-macos.sh v1.4.6` makes `out/openGym-Server-<app version>-<n>-macos-arm64.dmg`.
 Needs Rust, Node 26 and Xcode's command line tools.
 
+The tray and menu bar icons are pixel art for each system and size, in `app/assets/tray/`.
+To change them, edit and run `python3 build/tray-icons.py` (needs `rsvg-convert` and ImageMagick): it
+redraws every icon and checks contrast and sharpness.
+
 All four packages (Mac, Windows, Linux x64 and arm64) are built and tested by
 `.github/workflows/build.yml`.
 

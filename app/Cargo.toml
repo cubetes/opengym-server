@@ -6,7 +6,7 @@ publish = false
 license = "AGPL-3.0-or-later"
 
 [features]
-tray = ["dep:tray-icon", "dep:tao", "dep:png", "dep:notify-rust", "dep:wry", "dep:window-vibrancy"]
+tray = ["dep:tray-icon", "dep:tao", "dep:png", "dep:notify-rust", "dep:wry", "dep:window-vibrancy", "dep:windows-sys"]
 
 [[bin]]
 name = "opengym-server"
@@ -35,6 +35,10 @@ window-vibrancy = { version = "0.8", optional = true }
 # The Mac shows notifications through osascript, as the Swift app did.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = { version = "4", optional = true }
+
+# Already built for tao and tray-icon: the tray reads the taskbar's theme, icon size and high contrast.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

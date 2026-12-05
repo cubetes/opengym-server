@@ -30,9 +30,6 @@ const REFRESH: Duration = Duration::from_secs(30);
 const ALERT_AFTER: u64 = 60;
 // A copy still in progress could show the new build.txt early: wait for a second look.
 const HANDOVER_AFTER: u64 = 25;
-// The logo's dumbbell is lime green on near-black.
-const GREEN_MIN: u8 = 150;
-const ICON_SIZE: u32 = if cfg!(target_os = "macos") { 64 } else { 32 };
 
 #[derive(Debug, PartialEq)]
 struct Texts {
@@ -78,141 +75,57 @@ fn menu_texts(s: &Status, phone: &PhoneStatus, today: &str, now: u64) -> Texts {
     }
 }
 
-/// RGBA, `size`×`size`: the logo's green pixels (the dumbbell) fitted in, the rest transparent, and
-/// a status mark bottom right — filled (up), half (partial) or a ring (down), so it still reads as a
-/// macOS template image, which keeps only the shape. None = no mark (still checking). `update`: an
-/// update is ready to install, shown as an up arrow bottom left.
-fn icon_rgba(logo: Option<(&[u8], u32, u32)>, size: u32, state: Option<State>, update: bool) -> Vec<u8> {
-    let n = size as usize;
-    let mut out = vec![0u8; n * n * 4];
-    if let Some((px, w, h)) = logo {
-        let kept = |x: u32, y: u32| {
-            let i = ((y * w + x) * 4) as usize;
-            (px[i + 1] > GREEN_MIN && px[i + 3] > 0).then(|| &px[i..i + 3])
-        };
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-        for y in 0..h {
-            for x in 0..w {
-                if kept(x, y).is_some() {
-                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
-                }
-            }
-        }
-        if x1 > x0 {
-            let scale = size as f64 / (x1 - x0).max(y1 - y0) as f64;
-            // Centred across, in the top 60 % down, clear of the status mark.
-            let (ox, oy) = ((size as f64 - (x1 - x0) as f64 * scale) / 2.0, ((size as f64 * 0.6 - (y1 - y0) as f64 * scale) / 2.0).max(0.0));
-            // The source pixels under output pixel `o` along one axis, within the dumbbell's box.
-            let span = |o: u32, off: f64, lo: u32, hi: u32| {
-                let a = (lo as f64 + (o as f64 - off) / scale).floor().max(lo as f64) as u32;
-                let b = (lo as f64 + (o as f64 + 1.0 - off) / scale).ceil().min(hi as f64) as u32;
-                (a < hi && b > lo).then(|| a..b.max(a + 1))
-            };
-            for y in 0..size {
-                for x in 0..size {
-                    let (Some(xs), Some(ys)) = (span(x, ox, x0, x1), span(y, oy, y0, y1)) else { continue };
-                    let (mut total, mut hits, mut sum) = (0u32, 0u32, [0u32; 3]);
-                    for sy in ys {
-                        for sx in xs.clone() {
-                            total += 1;
-                            if let Some(c) = kept(sx, sy) {
-                                hits += 1;
-                                (0..3).for_each(|k| sum[k] += c[k] as u32);
-                            }
-                        }
-                    }
-                    if hits > 0 {
-                        let i = ((y * size + x) * 4) as usize;
-                        (0..3).for_each(|k| out[i + k] = (sum[k] / hits) as u8);
-                        out[i + 3] = (hits * 255 / total) as u8;
-                    }
-                }
-            }
-        }
-    }
-    if let Some(state) = state {
-        mark(&mut out, size, state);
-    }
-    if update {
-        update_mark(&mut out, size);
-    }
-    out
+/// The art this system's tray wants now: (set, shipped size, times to double it, high contrast).
+#[cfg(target_os = "macos")]
+fn look() -> (&'static str, u32, u32, bool) {
+    ("macos", 44, 1, false) // a template: macOS draws it for light, dark and tinted menu bars
 }
 
-/// An update is ready: an up arrow bottom left, opposite the status mark, blue where colour shows.
-fn update_mark(out: &mut [u8], size: u32) {
-    let s = size as f64;
-    let (r, gap) = (s / 5.0, s / 16.0);
-    let (cx, cy) = (r, s - r);
-    let cover = |inside: f64| (inside + 0.5).clamp(0.0, 1.0);
-    // How far a point is inside the head: the least of its distances to the three sides.
-    let (hw, top, base) = (r * 0.95, cy - r, cy);
-    let slant = ((base - top).powi(2) + hw * hw).sqrt();
-    for y in 0..size {
-        for x in 0..size {
-            let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
-            let i = ((y * size + x) * 4) as usize;
-            let (dx, dy) = (px - cx, py - cy);
-            out[i + 3] = (out[i + 3] as f64 * (1.0 - cover(r + gap - (dx * dx + dy * dy).sqrt()))) as u8;
-            // Head: inside below the two slanted sides and above the base.
-            let side = ((py - top) * hw - dx.abs() * (base - top)) / slant;
-            let head = cover((base - py).min(side));
-            let shaft = cover((s / 11.0 - dx.abs()).min(cy + r - py).min(py - (base - 1.0)));
-            let a = head.max(shaft);
-            if a > 0.0 {
-                out[i..i + 3].copy_from_slice(&[10, 132, 255]);
-                out[i + 3] = (a * 255.0).round() as u8;
-            }
-        }
-    }
-}
-
-fn mark(out: &mut [u8], size: u32, state: State) {
-    let s = size as f64;
-    let (r, gap, ring) = (s / 5.0, s / 16.0, s / 12.0);
-    let c = s - r;
-    let rgb = match state {
-        State::Up => [52, 199, 89],
-        State::Partial => [255, 149, 0],
-        State::Down => [255, 59, 48],
+#[cfg(windows)]
+fn look() -> (&'static str, u32, u32, bool) {
+    use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor};
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+    use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (px, times) = opengym_server::tray_art::windows_size(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32);
+    let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, dwFlags: 0, lpszDefaultScheme: std::ptr::null_mut() };
+    let high = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0) } != 0 && hc.dwFlags & HCF_HIGHCONTRASTON != 0;
+    let light = if high {
+        // High contrast themes don't set SystemUsesLightTheme: go by their window colour (0x00BBGGRR).
+        let c = unsafe { GetSysColor(COLOR_WINDOW) };
+        299 * (c & 0xFF) + 587 * (c >> 8 & 0xFF) + 114 * (c >> 16 & 0xFF) >= 128_000
+    } else {
+        // The taskbar follows the system theme, not the apps' one. Missing (Windows 10 1809 and older): dark.
+        let (mut v, mut n) = (0u32, 4u32);
+        let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let name = wide("SystemUsesLightTheme");
+        (unsafe { RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), (&raw mut v).cast(), &mut n) } == 0) && v == 1
     };
-    // How much of a pixel lies inside an edge `inside` pixels away (soft over one pixel).
-    let cover = |inside: f64| (inside + 0.5).clamp(0.0, 1.0);
-    for y in 0..size {
-        for x in 0..size {
-            let (dx, dy) = (x as f64 + 0.5 - c, y as f64 + 0.5 - c);
-            let d = (dx * dx + dy * dy).sqrt();
-            let i = ((y * size + x) * 4) as usize;
-            // A clear gap around the mark, so it stands apart from the dumbbell.
-            out[i + 3] = (out[i + 3] as f64 * (1.0 - cover(r + gap - d))) as u8;
-            let filled = match state {
-                State::Up => true,
-                State::Partial => dx < 0.0,
-                State::Down => false,
-            };
-            let a = if filled { cover(r - d) } else { cover(r - d).min(cover(d - (r - ring))) };
-            if a > 0.0 {
-                out[i..i + 3].copy_from_slice(&rgb);
-                out[i + 3] = (a * 255.0).round() as u8;
-            }
-        }
-    }
+    (if light { "windows-light" } else { "windows-dark" }, px, times, high)
 }
 
-/// openGym's logo from the web build, as RGBA.
-fn load_logo(file: &Path) -> Option<(Vec<u8>, u32, u32)> {
-    let mut d = png::Decoder::new(std::io::BufReader::new(fs::File::open(file).ok()?));
-    d.set_transformations(png::Transformations::normalize_to_color8());
-    let mut r = d.read_info().ok()?;
-    let mut buf = vec![0; r.output_buffer_size()?];
-    let info = r.next_frame(&mut buf).ok()?;
-    let px = &buf[..info.buffer_size()];
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => px.to_vec(),
-        png::ColorType::Rgb => px.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect(),
-        _ => return None,
-    };
-    Some((rgba, info.width, info.height))
+#[cfg(target_os = "linux")]
+fn look() -> (&'static str, u32, u32, bool) {
+    // GNOME draws tray icons at 16 px, KDE at 22: each gets its art doubled, which they shrink 2:1.
+    if !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE")) {
+        return ("linux-dark", 32, 1, false); // lean: GNOME's top bar is dark; a light shell theme gets dark-bar art. Read the portal if that's reported.
+    }
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
+    let globals = config.and_then(|c| fs::read_to_string(c.join("kdeglobals")).ok());
+    // No colour scheme written yet: Plasma's default, Breeze, is light.
+    let dark = globals.and_then(|g| opengym_server::tray_art::kde_dark(&g)).unwrap_or(false);
+    (if dark { "linux-dark" } else { "linux-light" }, 44, 1, false)
+}
+
+fn tray_icon((set, px, times, high): (&str, u32, u32, bool), state: Option<State>, update: bool) -> Icon {
+    let mut rgba = opengym_server::tray_art::icon(set, px, state, update).expect("the tray art ships with the app");
+    if high {
+        opengym_server::tray_art::full_ink(&mut rgba);
+    }
+    let (rgba, n) = if times == 2 { (opengym_server::tray_art::double(&rgba, px), px * 2) } else { (rgba, px) };
+    // The Mac art is @2x (44 px for the 22 pt menu bar); the scale is ignored elsewhere.
+    Icon::from_rgba_with_scale(rgba, n, n, if cfg!(target_os = "macos") { 2.0 } else { 1.0 }).expect("icon")
 }
 
 /// Alert once when it has been bad for ALERT_AFTER seconds, and once when it is back.
@@ -649,11 +562,6 @@ fn main() {
     menu.append_items(&items).expect("menu");
     let update_at = if linux { 6 } else { 4 };
 
-    let logo = load_logo(&q.server().join("dist").join("icon-180.png"));
-    let icon = move |state, update| {
-        let rgba = icon_rgba(logo.as_ref().map(|(px, w, h)| (px.as_slice(), *w, *h)), ICON_SIZE, state, update);
-        Icon::from_rgba(rgba, ICON_SIZE, ICON_SIZE).expect("icon")
-    };
 
     let (poke, poked) = mpsc::channel::<()>();
     let mut poked = Some(poked);
@@ -691,9 +599,9 @@ fn main() {
             Event::NewEvents(StartCause::Init) => {
                 let b = TrayIconBuilder::new().with_menu(Box::new(menu.clone())).with_menu_on_left_click(false).with_tooltip("openGym Server");
                 #[cfg(target_os = "macos")]
-                let t = b.with_icon_templated(icon(None, false)).build();
+                let t = b.with_icon_templated(tray_icon(look(), None, false)).build();
                 #[cfg(not(target_os = "macos"))]
-                let t = b.with_icon(icon(None, false)).build();
+                let t = b.with_icon(tray_icon(look(), None, false)).build();
                 match t {
                     Ok(t) => tray = Some(t),
                     Err(e) => {
@@ -743,13 +651,15 @@ fn main() {
                     (None, true) => update_shown = menu.remove(&update_i).is_err(),
                     (None, false) => {}
                 }
-                let shown = (seen.status.state, seen.status.update_ready);
+                // The look is read on every tick: the taskbar theme or scaling may have changed.
+                let shown = (seen.status.state, seen.status.update_ready, look());
                 if let Some(tray) = tray.as_ref().filter(|_| shown_state != Some(shown)) {
                     shown_state = Some(shown);
+                    let icon = tray_icon(shown.2, Some(shown.0), shown.1);
                     #[cfg(target_os = "macos")]
-                    let _ = tray.set_icon_templated(Some(icon(Some(shown.0), shown.1)));
+                    let _ = tray.set_icon_templated(Some(icon));
                     #[cfg(not(target_os = "macos"))]
-                    let _ = tray.set_icon(Some(icon(Some(shown.0), shown.1)));
+                    let _ = tray.set_icon(Some(icon));
                     let ready = if shown.1 { " · update ready to install" } else { "" };
                     let _ = tray.set_tooltip(Some(format!("openGym Server: {}{ready}", state_text(shown.0))));
                 }
@@ -1059,61 +969,6 @@ mod tests {
         let phone = |ps| menu_texts(&status(State::Up), &ps, "2026-11-29", now).phone;
         assert_eq!(phone(PhoneStatus::NoTailscale), "Phone access needs Tailscale…");
         assert_eq!(phone(PhoneStatus::NotReady("Sign in to Tailscale.".into())), "Phone access: Sign in to Tailscale. …");
-    }
-
-    // A 20×20 "logo": dark, with a green bar at x 2..18, y 8..12 (bounding box 16×4).
-    fn logo() -> Vec<u8> {
-        let mut px = Vec::new();
-        for y in 0..20 {
-            for x in 0..20 {
-                let bar = (2..18).contains(&x) && (8..12).contains(&y);
-                px.extend_from_slice(if bar { &[160, 230, 60, 255] } else { &[16, 16, 20, 255] });
-            }
-        }
-        px
-    }
-
-    fn at(img: &[u8], size: u32, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y * size + x) * 4) as usize;
-        img[i..i + 4].try_into().unwrap()
-    }
-
-    #[test]
-    fn icon_keeps_dumbbell_pixels() {
-        let src = logo();
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Up), false);
-        assert_eq!(img.len(), 32 * 32 * 4);
-        // The bar, scaled 2× to 32×8 (rows 5.6..13.6), keeps its colour; the dark rest is gone.
-        assert_eq!(at(&img, 32, 2, 9), [160, 230, 60, 255]);
-        assert_eq!(at(&img, 32, 2, 4)[3], 0);
-        assert_eq!(at(&img, 32, 2, 24)[3], 0);
-        // The status mark, bottom right (centre 25.6, radius 6.4): filled when up.
-        let dot = at(&img, 32, 25, 25);
-        assert_eq!(dot[3], 255);
-        assert!(dot[1] > dot[0], "green dot: {dot:?}");
-        // Down: a red ring, empty in the middle.
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Down), false);
-        assert_eq!(at(&img, 32, 25, 25)[3], 0);
-        let ring = at(&img, 32, 25, 20);
-        assert_eq!(ring[3], 255);
-        assert!(ring[0] > 200 && ring[1] < 100, "red ring: {ring:?}");
-        // Partial: the left half filled, the right half empty.
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Partial), false);
-        assert_eq!(at(&img, 32, 23, 25)[3], 255);
-        assert_eq!(at(&img, 32, 28, 25)[3], 0);
-        // No logo file: just the mark; still checking: just the dumbbell.
-        let img = icon_rgba(None, 64, Some(State::Up), false);
-        assert_eq!(at(&img, 64, 4, 32)[3], 0);
-        assert_eq!(at(&img, 64, 51, 51)[3], 255);
-        let img = icon_rgba(Some((&src, 20, 20)), 32, None, false);
-        assert_eq!(at(&img, 32, 24, 9), [160, 230, 60, 255]);
-        assert_eq!(at(&img, 32, 6, 29)[3], 0);
-        // An update ready: a blue up arrow bottom left (head and shaft), the status mark kept.
-        let img = icon_rgba(Some((&src, 20, 20)), 32, Some(State::Up), true);
-        assert_eq!(at(&img, 32, 6, 22), [10, 132, 255, 255]);
-        assert_eq!(at(&img, 32, 6, 29), [10, 132, 255, 255]);
-        assert_eq!(at(&img, 32, 1, 29)[3], 0, "beside the shaft: empty");
-        assert_eq!(at(&img, 32, 25, 25)[3], 255);
     }
 
     #[test]
