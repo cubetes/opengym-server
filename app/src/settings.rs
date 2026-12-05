@@ -46,6 +46,14 @@ OFF_USER_AGENT=openGym Server/{version} (https://github.com/cubetes/opengym-serv
     )
 }
 
+/// openNutrition's port and its database's, from `nutrition.env`.
+pub fn nutrition_ports(text: &str) -> Option<(u16, u16)> {
+    let app = env_value(text, "PORT")?.parse().ok()?;
+    let url = env_value(text, "DATABASE_URL")?;
+    let pg = url.rsplit_once('@')?.1.split_once('/')?.0.rsplit_once(':')?.1.parse().ok()?;
+    Some((app, pg))
+}
+
 /// PostgreSQL's port (from 5433) and openNutrition's (from 3100), never one of `taken` (openGym's).
 pub fn choose_nutrition_ports(free: &dyn Fn(u16) -> bool, taken: &[u16]) -> (u16, u16) {
     let ok = |p: u16| free(p) && !taken.contains(&p);
