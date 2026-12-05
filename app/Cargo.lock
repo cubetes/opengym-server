@@ -1717,6 +1717,7 @@ version = "2.0.0"
 dependencies = [
  "chrono",
  "flate2",
+ "gio",
  "libc",
  "notify-rust",
  "png",

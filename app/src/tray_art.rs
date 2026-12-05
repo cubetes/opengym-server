@@ -64,11 +64,58 @@ pub fn full_ink(rgba: &mut [u8]) {
 
 /// KDE: whether the colour scheme in kdeglobals is dark, from its window background.
 pub fn kde_dark(kdeglobals: &str) -> Option<bool> {
-    let section = kdeglobals.split("\n[").find(|s| s.trim_start_matches('[').starts_with("Colors:Window]"))?;
-    let rgb = section.lines().find_map(|l| l.strip_prefix("BackgroundNormal="))?;
-    let c: Vec<f64> = rgb.trim().split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>().ok()?;
+    let rgb = ini_value(kdeglobals, "Colors:Window", "BackgroundNormal")?;
+    let c: Vec<f64> = rgb.split(',').map(|v| v.trim().parse()).collect::<Result<_, _>>().ok()?;
     let [r, g, b] = c[..] else { return None };
     Some(0.299 * r + 0.587 * g + 0.114 * b < 128.0)
+}
+
+/// KDE: whether the Plasma style (the panel) is dark; None when it follows the colour scheme.
+pub fn plasma_style_dark(plasmarc: &str) -> Option<bool> {
+    match ini_value(plasmarc, "Theme", "name")? {
+        "breeze-dark" => Some(true),
+        "breeze-light" => Some(false),
+        _ => None,
+    }
+}
+
+/// `key`'s value in `[section]` of a KDE settings file.
+fn ini_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
+    let head = format!("[{section}]");
+    let lines = text.lines().skip_while(|l| l.trim() != head).skip(1);
+    lines.take_while(|l| !l.trim_start().starts_with('[')).find_map(|l| l.strip_prefix(key)?.trim_start().strip_prefix('=')).map(str::trim)
+}
+
+/// What the Linux settings portal answered for a u32 key, under its variant wrappers.
+#[cfg(target_os = "linux")]
+pub fn portal_u32(v: &gio::glib::Variant) -> Option<u32> {
+    let mut v = v.clone();
+    for _ in 0..4 {
+        if let Some(n) = v.get::<u32>() {
+            return Some(n);
+        }
+        v = v.as_variant().or_else(|| (v.is_container() && v.n_children() > 0).then(|| v.child_value(0)))?;
+    }
+    None
+}
+
+/// The Linux desktop's style and contrast from the settings portal (GNOME, KDE and others):
+/// color-scheme 0 none / 1 dark / 2 light, contrast 0 normal / 1 high. None: not answered.
+#[cfg(target_os = "linux")]
+pub fn portal_appearance() -> (Option<u32>, Option<u32>) {
+    use gio::glib::ToVariant;
+    let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
+        return (None, None);
+    };
+    let read = |key: &str| {
+        // ReadOne is the current call; portals before 2023 only have Read.
+        ["ReadOne", "Read"].into_iter().find_map(|method| {
+            let args = ("org.freedesktop.appearance", key).to_variant();
+            let flags = gio::DBusCallFlags::NONE;
+            bus.call_sync(Some("org.freedesktop.portal.Desktop"), "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", method, Some(&args), None, flags, 500, gio::Cancellable::NONE).ok()
+        })
+    };
+    (read("color-scheme").and_then(|v| portal_u32(&v)), read("contrast").and_then(|v| portal_u32(&v)))
 }
 
 #[cfg(test)]
@@ -141,6 +188,27 @@ mod tests {
         let mut img = px;
         full_ink(&mut img);
         assert_eq!(img.map(|v| v), [1, 2, 3, 255, 5, 6, 7, 255, 9, 9, 9, 0, 0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn kde_panel_style() {
+        // Breeze Twilight: light apps (kdeglobals) but a dark panel (the Plasma style).
+        assert_eq!(plasma_style_dark("[Theme]\nname=breeze-dark\n"), Some(true));
+        assert_eq!(plasma_style_dark("[Other]\nx=1\n\n[Theme]\nname=breeze-light\n"), Some(false));
+        // "default" (Breeze) follows the colour scheme; so does a style we don't know.
+        assert_eq!(plasma_style_dark("[Theme]\nname=default\n"), None);
+        assert_eq!(plasma_style_dark("[Theme]\nname=some-third-party\n"), None);
+        assert_eq!(plasma_style_dark(""), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn portal_answers_unwrapped() {
+        use gio::glib::{ToVariant, Variant};
+        let v = |n: u32| Variant::from_variant(&n.to_variant());
+        assert_eq!(portal_u32(&(v(2),).to_variant()), Some(2), "ReadOne: (v)");
+        assert_eq!(portal_u32(&(Variant::from_variant(&v(1)),).to_variant()), Some(1), "Read: (v) holding v");
+        assert_eq!(portal_u32(&("dark",).to_variant()), None);
     }
 
     #[test]

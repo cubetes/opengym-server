@@ -76,13 +76,15 @@ fn menu_texts(s: &Status, phone: &PhoneStatus, today: &str, now: u64) -> Texts {
 }
 
 /// The art this system's tray wants now: (set, shipped size, times to double it, high contrast).
+type Look = (&'static str, u32, u32, bool);
+
 #[cfg(target_os = "macos")]
-fn look() -> (&'static str, u32, u32, bool) {
+fn look() -> Look {
     ("macos", 44, 1, false) // a template: macOS draws it for light, dark and tinted menu bars
 }
 
 #[cfg(windows)]
-fn look() -> (&'static str, u32, u32, bool) {
+fn look() -> Look {
     use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
@@ -106,19 +108,24 @@ fn look() -> (&'static str, u32, u32, bool) {
 }
 
 #[cfg(target_os = "linux")]
-fn look() -> (&'static str, u32, u32, bool) {
+fn look() -> Look {
+    use opengym_server::tray_art;
+    let (scheme, contrast) = tray_art::portal_appearance();
+    let high = contrast == Some(1);
     // GNOME draws tray icons at 16 px, KDE at 22: each gets its art doubled, which they shrink 2:1.
     if !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE")) {
-        return ("linux-dark", 32, 1, false); // lean: GNOME's top bar is dark; a light shell theme gets dark-bar art. Read the portal if that's reported.
+        // GNOME's top bar is dark unless the light style is chosen (portal color-scheme 2).
+        return (if scheme == Some(2) { "linux-light" } else { "linux-dark" }, 32, 1, high);
     }
     let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
-    let globals = config.and_then(|c| fs::read_to_string(c.join("kdeglobals")).ok());
-    // No colour scheme written yet: Plasma's default, Breeze, is light.
-    let dark = globals.and_then(|g| opengym_server::tray_art::kde_dark(&g)).unwrap_or(false);
-    (if dark { "linux-dark" } else { "linux-light" }, 44, 1, false)
+    let read = |name: &str| config.as_ref().and_then(|c| fs::read_to_string(c.join(name)).ok());
+    // The panel follows the Plasma style when it is forced dark or light (Breeze Twilight: a dark
+    // panel with light apps), else the colour scheme; none written yet is Plasma's default, light.
+    let dark = read("plasmarc").and_then(|t| tray_art::plasma_style_dark(&t)).or_else(|| read("kdeglobals").and_then(|t| tray_art::kde_dark(&t))).unwrap_or(false);
+    (if dark { "linux-dark" } else { "linux-light" }, 44, 1, high)
 }
 
-fn tray_icon((set, px, times, high): (&str, u32, u32, bool), state: Option<State>, update: bool) -> Icon {
+fn tray_icon((set, px, times, high): Look, state: Option<State>, update: bool) -> Icon {
     let mut rgba = opengym_server::tray_art::icon(set, px, state, update).expect("the tray art ships with the app");
     if high {
         opengym_server::tray_art::full_ink(&mut rgba);
@@ -207,6 +214,8 @@ struct Seen {
     phone: PhoneStatus,
     /// When the checks started failing (for "… at 12:31").
     bad_since: Option<u64>,
+    /// The tray art to use: read here, off the event loop, because asking the desktop can wait.
+    look: Look,
 }
 
 enum Ev {
@@ -482,7 +491,7 @@ fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>
             notify(&if ok { "openGym is running again.".to_string() } else { format!("{}.", state_text(status.state)) });
         }
         let phone = tailscale::phone(&q);
-        if proxy.send_event(Ev::Seen(Box::new(Seen { status, phone, bad_since }))).is_err() {
+        if proxy.send_event(Ev::Seen(Box::new(Seen { status, phone, bad_since, look: look() }))).is_err() {
             return;
         }
         if let Err(mpsc::RecvTimeoutError::Disconnected) = poke.recv_timeout(REFRESH) {
@@ -651,8 +660,8 @@ fn main() {
                     (None, true) => update_shown = menu.remove(&update_i).is_err(),
                     (None, false) => {}
                 }
-                // The look is read on every tick: the taskbar theme or scaling may have changed.
-                let shown = (seen.status.state, seen.status.update_ready, look());
+                // The look comes with every tick: the taskbar theme, scaling or contrast may have changed.
+                let shown = (seen.status.state, seen.status.update_ready, seen.look);
                 if let Some(tray) = tray.as_ref().filter(|_| shown_state != Some(shown)) {
                     shown_state = Some(shown);
                     let icon = tray_icon(shown.2, Some(shown.0), shown.1);

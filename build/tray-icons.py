@@ -18,7 +18,8 @@ COMBOS = [(s, False) for s in STATES] + [(s, True) for s in STATES]
 # h: heights (inner plate, outer plate, bar), all on one axis; y: the dumbbell's top row without
 # and with a status badge; badge: disc diameter d at its top-left corner, moat, and the knocked-out
 # glyph rects (badge-local x, y, w, h); dot: the update dot. On Windows and Linux a badge always
-# wins over the dot: there is no room for both without cutting a plate to a stub.
+# wins over the dot: there is no room for both without cutting a plate to a stub. With the dot
+# alone, the dumbbell moves down just enough that the dot's moat cuts nothing.
 GRIDS = {
     ("win", 16): dict(cols=[2, 1, 2, 6, 2, 1, 2], x0=0, h=(10, 6, 2), y=dict(plain=3, badge=0),
                       badge=dict(d=9, at=(7, 7), moat=1, bang=[(4, 2, 1, 3), (4, 6, 1, 1)], stop=[(2, 4, 5, 1)]),
@@ -88,7 +89,11 @@ def dumbbell(g, y0):
 def svg(g, size, st, state, update):
     aa, badge = g.get("aa", False), state in ("partly", "stopped")
     dot = g["dot"] if update and (not badge or g.get("dot_with_badge")) else None
-    rects = dumbbell(g, g["y"]["badge" if badge else "plain"])
+    y0 = g["y"]["badge" if badge else "plain"]
+    if dot and not badge and not aa:
+        y0 = max(y0, dot["at"][1] + dot["d"] + dot["moat"])
+    rects = dumbbell(g, y0)
+    assert max(y + h for _, y, _, h in rects) <= size, ("the dumbbell runs off the icon", size, state, update)
 
     def moat(spec):  # round on the Mac; elsewhere a square cut that takes a plate's full width
         (ax, ay), d, m = spec["at"], spec["d"], spec["moat"]
@@ -97,6 +102,7 @@ def svg(g, size, st, state, update):
         x1, y1, x2, y2 = ax - m, ay - m, ax + d + m, ay + d + m
         for px, py, pw, ph in rects[1:]:
             if py < y2 and py + ph > y1 and px < x2 and px + pw > x1:
+                assert spec is not g.get("dot"), ("the update dot cuts a plate", size, state)
                 x1, x2 = min(x1, px), max(x2, px + pw)
         return f'<rect x="{x1}" y="{y1}" width="{x2 - x1}" height="{y2 - y1}"/>'
 
