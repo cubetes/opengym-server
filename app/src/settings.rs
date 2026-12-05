@@ -21,6 +21,46 @@ FIRST_USER_ADMIN=1
     )
 }
 
+/// openNutrition's own settings file (it reads PORT, SESSION_DAYS, TRUST_PROXY too, so never openGym's).
+#[allow(clippy::too_many_arguments)]
+pub fn nutrition_env(port: u16, pg_port: u16, password: &str, app_url: &str, opengym_url: &str, opengym_origin: &str, uploads: &Path, version: &str) -> String {
+    format!(
+        "# openNutrition settings, written by openGym Server (see openNutrition's docs/CONFIGURATION.md).
+# The phone step rewrites APP_URL. The password is this computer's own; the database only listens here.
+PORT={port}
+HOSTNAME=127.0.0.1
+NODE_ENV=production
+DATABASE_URL=postgres://opennutrition:{password}@127.0.0.1:{pg_port}/opennutrition
+AUTO_MIGRATE=true
+UPLOAD_DIR={}
+APP_URL={app_url}
+OPENGYM_URL={opengym_url}
+INTEGRATION_ORIGINS={opengym_origin}
+REGISTRATION_OPEN=false
+LOGIN_REQUIRED=true
+TRUST_PROXY=true
+NEXT_TELEMETRY_DISABLED=1
+OFF_USER_AGENT=openGym Server/{version} (https://github.com/cubetes/opengym-server)
+",
+        uploads.display()
+    )
+}
+
+/// PostgreSQL's port (from 5433) and openNutrition's (from 3100), never one of `taken` (openGym's).
+pub fn choose_nutrition_ports(free: &dyn Fn(u16) -> bool, taken: &[u16]) -> (u16, u16) {
+    let ok = |p: u16| free(p) && !taken.contains(&p);
+    let pg = (5433..).find(|p| ok(*p)).expect("a free port");
+    let app = (3100..).find(|p| ok(*p) && *p != pg).expect("a free port");
+    (pg, app)
+}
+
+/// 32 hex characters from the system's random source: the database password.
+pub fn new_password() -> String {
+    let mut b = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("system random source");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 fn key_rest<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.trim_start_matches('\u{feff}').strip_prefix(key)?.strip_prefix('=')
 }
@@ -223,6 +263,44 @@ pub fn is_newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nutrition_env_has_every_key() {
+        let e = nutrition_env(3100, 5433, "abc123", "http://127.0.0.1:3100", "http://127.0.0.1:8080", "https://m.ts.net", Path::new("/d/nutrition/uploads"), "3.0.0");
+        for (k, v) in [
+            ("PORT", "3100"),
+            ("HOSTNAME", "127.0.0.1"),
+            ("NODE_ENV", "production"),
+            ("DATABASE_URL", "postgres://opennutrition:abc123@127.0.0.1:5433/opennutrition"),
+            ("AUTO_MIGRATE", "true"),
+            ("UPLOAD_DIR", "/d/nutrition/uploads"),
+            ("APP_URL", "http://127.0.0.1:3100"),
+            ("OPENGYM_URL", "http://127.0.0.1:8080"),
+            ("INTEGRATION_ORIGINS", "https://m.ts.net"),
+            ("REGISTRATION_OPEN", "false"),
+            ("LOGIN_REQUIRED", "true"),
+            ("TRUST_PROXY", "true"),
+            ("NEXT_TELEMETRY_DISABLED", "1"),
+            ("OFF_USER_AGENT", "openGym Server/3.0.0 (https://github.com/cubetes/opengym-server)"),
+        ] {
+            assert_eq!(env_value(&e, k).as_deref(), Some(v), "{k}");
+        }
+        assert!(env_value(&e, "AI_PROVIDER").is_none());
+    }
+
+    #[test]
+    fn nutrition_ports_skip_taken() {
+        let busy = [5433, 3101];
+        let (pg, app) = choose_nutrition_ports(&|p| !busy.contains(&p), &[3100, 8080]);
+        assert_eq!((pg, app), (5434, 3102));
+    }
+
+    #[test]
+    fn password_is_long_and_random() {
+        let (a, b) = (new_password(), new_password());
+        assert_ne!(a, b);
+        assert!(a.len() == 32 && a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+    }
 
     #[test]
     fn default_env_has_keys() {
