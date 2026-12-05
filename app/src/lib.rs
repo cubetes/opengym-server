@@ -3,6 +3,7 @@ pub mod backup;
 pub mod cmd;
 pub mod flows;
 pub mod media;
+pub mod news;
 pub mod page;
 pub mod panel;
 pub mod paths;
