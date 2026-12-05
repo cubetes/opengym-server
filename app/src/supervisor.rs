@@ -81,6 +81,8 @@ struct Kid {
     after_port: Option<u16>,
     /// Started only once this file exists (set-up has made what the child needs).
     gate: Option<PathBuf>,
+    /// openNutrition: started only once the database runs its version (backed up before a new one).
+    version_gate: Option<Paths>,
     proc: Option<Child>,
     since: Instant,
     delay: Duration,
@@ -89,7 +91,7 @@ struct Kid {
 
 #[allow(clippy::too_many_arguments)]
 fn new_kid(name: &'static str, log: PathBuf, program: PathBuf, cwd: PathBuf, args: Vec<OsString>, env: Vec<(&'static str, PathBuf)>, port: u16, now: Instant) -> Kid {
-    Kid { name, log, program, cwd, args, env, port, after_port: None, gate: None, proc: None, since: now, delay: Duration::ZERO, due: now }
+    Kid { name, log, program, cwd, args, env, port, after_port: None, gate: None, version_gate: None, proc: None, since: now, delay: Duration::ZERO, due: now }
 }
 
 pub(crate) fn port_answers(port: u16) -> bool {
@@ -227,6 +229,7 @@ fn nutrition_parts(p: &Paths, now: Instant) -> Option<(Db, Kid)> {
     let kid = Kid {
         after_port: Some(pg),
         gate: Some(p.nutrition().join("catalogue-loaded")),
+        version_gate: Some(p.clone()),
         ..new_kid("openNutrition", p.logs.join("nutrition.log"), p.node(), p.nutrition_server(), vec![env_flag, "server.js".into()], vec![], app, now)
     };
     Some((db, kid))
@@ -234,7 +237,7 @@ fn nutrition_parts(p: &Paths, now: Instant) -> Option<(Db, Kid)> {
 
 impl Kid {
     fn may_start(&self, up: &dyn Fn(u16) -> bool) -> bool {
-        self.gate.as_ref().is_none_or(|g| g.exists()) && self.after_port.is_none_or(up)
+        self.gate.as_ref().is_none_or(|g| g.exists()) && self.version_gate.as_ref().is_none_or(|p| backup::nutrition_version(p).1) && self.after_port.is_none_or(up)
     }
 
     /// A port held by someone else is named (log + `port-taken` for the status), not fought over.
@@ -286,6 +289,44 @@ impl Kid {
         let _ = c.wait();
     }
 }
+
+/// Work that may take a while (pg_dump) runs on its own thread, one at a time, so restarts never wait.
+#[derive(Default, Clone)]
+struct Chore(std::sync::Arc<AtomicBool>);
+
+impl Chore {
+    /// False (and nothing runs) while the previous one is still going.
+    fn start(&self, f: impl FnOnce() + Send + 'static) -> bool {
+        if self.0.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        let busy = self.0.clone();
+        std::thread::spawn(move || {
+            f();
+            busy.store(false, Ordering::SeqCst);
+        });
+        true
+    }
+}
+
+/// Before openNutrition first runs a new version: its database is dumped, else it stays stopped and
+/// `nutrition/held` says why (the status shows it); tried again every few minutes.
+fn back_up_before_new_version(p: &Paths) {
+    let (Some(new), false) = backup::nutrition_version(p) else { return };
+    let held = p.nutrition().join("held");
+    match backup::before_version(p, &new, &|to| backup::nutrition_dump(p, to)) {
+        Ok(()) => {
+            let _ = fs::remove_file(&held);
+            note(&p.logs.join("nutrition.log"), &format!("backed up the food database before openNutrition {new}"));
+        }
+        Err(e) => {
+            let _ = fs::write(&held, format!("Waiting for a backup before openNutrition {new}: {e}"));
+            note(&p.logs.join("nutrition.log"), &format!("openNutrition {new} waits: the backup before it failed ({e})"));
+        }
+    }
+}
+
+const HELD_RETRY: Duration = Duration::from_secs(300);
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
@@ -346,6 +387,8 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
     let mut db: Option<Db> = None;
     note(&api_log, &format!("starting (process {})", std::process::id()));
     let mut backup_at: Option<Instant> = None;
+    let (backups, versions) = (Chore::default(), Chore::default());
+    let mut version_at: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
         // Set-up (or the first start after an update) may write nutrition.env while this runs.
         if db.is_none()
@@ -356,6 +399,11 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
         }
         if let Some(d) = &mut db {
             d.tick(&p.root);
+            if d.up && !backup::nutrition_version(p).1 && p.nutrition().join("catalogue-loaded").exists() && version_at.is_none_or(|t| t.elapsed() >= HELD_RETRY) {
+                version_at = Some(Instant::now());
+                let p = p.clone();
+                versions.start(move || back_up_before_new_version(&p));
+            }
         }
         for k in &mut kids {
             match k.proc.as_mut().map(|c| c.try_wait()) {
@@ -367,9 +415,12 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
         }
         if backup_at.is_none_or(|t| t.elapsed() >= BACKUP_EVERY) {
             backup_at = Some(Instant::now());
-            if let Err(e) = backup::daily_backup(p, chrono::Local::now().date_naive()) {
-                note(&api_log, &e);
-            }
+            let (p, log) = (p.clone(), api_log.clone());
+            backups.start(move || {
+                if let Err(e) = backup::daily_backup(&p, chrono::Local::now().date_naive()) {
+                    note(&log, &e);
+                }
+            });
         }
         sleep(Duration::from_millis(200));
     }
@@ -536,6 +587,34 @@ mod tests {
         assert!(again.up && again.starting.is_none());
         again.stop();
         assert!(!data.join("postmaster.pid").exists() && !port_answers(again.port));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn slow_chore_never_blocks() {
+        let c = Chore::default();
+        let t = Instant::now();
+        assert!(c.start(|| sleep(Duration::from_millis(400))));
+        assert!(t.elapsed() < Duration::from_millis(100), "returns at once");
+        assert!(!c.start(|| panic!("a second one while the first runs")));
+        while c.0.load(Ordering::SeqCst) {
+            sleep(Duration::from_millis(20));
+        }
+        assert!(c.start(|| {}), "free again afterwards");
+    }
+
+    #[test]
+    fn opennutrition_waits_for_its_version_backup() {
+        let p = temp("nutrition-version");
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::write(p.nutrition().join("catalogue-loaded"), "").unwrap();
+        fs::write(p.resources.join("NUTRITION_VERSION"), "0.4.0").unwrap();
+        fs::write(p.nutrition().join("version"), "0.3.0").unwrap();
+        let k = Kid { gate: Some(p.nutrition().join("catalogue-loaded")), version_gate: Some(p.clone()), ..new_kid("openNutrition", p.logs.join("n.log"), p.node(), p.root.clone(), vec![], vec![], 3100, Instant::now()) };
+        assert!(!k.may_start(&|_| true), "a new version waits for its backup");
+        fs::write(p.nutrition().join("version"), "0.4.0").unwrap();
+        assert!(k.may_start(&|_| true));
         fs::remove_dir_all(&p.root).unwrap();
     }
 

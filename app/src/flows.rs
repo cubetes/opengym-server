@@ -441,7 +441,7 @@ fn nutrition_password(text: &str) -> String {
 }
 
 /// Runs a shipped PostgreSQL tool against this computer's database; stderr is the error.
-fn pg_tool(p: &Paths, text: &str, tool: &str, args: &[&str]) -> Result<String, String> {
+pub(crate) fn pg_tool(p: &Paths, text: &str, tool: &str, args: &[&str]) -> Result<String, String> {
     let (_, port) = nutrition_ports(text).ok_or("openNutrition's settings have no database address.")?;
     let out = std::process::Command::new(p.postgres(tool))
         .args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "opennutrition"])
