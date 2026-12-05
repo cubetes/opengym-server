@@ -181,8 +181,7 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
         return 1;
     }
     // Started in a window of its own by `opengym-server update` on Windows: keep the result on screen.
-    // Over SSH nobody can press Enter there: it just ends, freeing the download lock and update/.
-    let own_window = cfg!(windows) && after.is_some() && !icon && std::env::var_os("SSH_CONNECTION").is_none();
+    let own_window = cfg!(windows) && after.is_some() && !icon;
     let finish = |code: i32| {
         if own_window {
             println!("{}", if code == 0 { "Done. Press Enter to close this window." } else { "Press Enter to close this window." });
@@ -215,6 +214,12 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     } else {
         None
     };
+    // Windows ends what an SSH session starts when it closes, and an icon can't come back on the
+    // desktop from there: over SSH, refuse before anything is stopped.
+    if cfg!(windows) && !update::is_staged(p) && std::env::var_os("SSH_CONNECTION").is_some() {
+        eprintln!("On Windows the update can't run over SSH: it would close the icon on the desktop and stop when the session ends. Use Install… in the icon's panel, or run this at the computer.");
+        return 1;
+    }
     if flags.is_empty() && !update::is_staged(p) && p.resources == flows::installed_resources(p) && let Some(code) = newest_release(p) {
         return code;
     }

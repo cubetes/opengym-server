@@ -2,7 +2,8 @@
 # release.yml), a signed release is published once every test has passed.
 name: build
 # Release runs carry their own name, so release.yml can tell them from builds started to test.
-run-name: ${{ inputs.release && 'Release build' || github.event.head_commit.message || github.event.pull_request.title || 'build' }}
+# An empty name falls back to GitHub's usual title (a push's first line, a pull request's title).
+run-name: ${{ inputs.release && 'Release build' || '' }}
 
 on:
   push:

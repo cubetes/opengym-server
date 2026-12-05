@@ -422,8 +422,12 @@ pub fn repoint(running: &Path, install: &Path, ours: Option<&str>, theirs: Optio
 pub fn upgrade(p: &Paths) -> Flow {
     let q = if update::is_staged(p) { Paths { resources: installed_resources(p), ..p.clone() } } else { installed(p) };
     let mut steps = Vec::new();
+    // On a Mac too: a copy opened from the disk image or Downloads stops here ("Move openGym Server
+    // to Applications"), before it restarts anything or records itself as installed.
     if q.resources != p.resources {
         steps.push(app_files_step("Installing the new app files", p));
+    } else if Os::current() == Os::Mac {
+        steps.push(app_files_step("Checking where the app is", p));
     }
     if Os::current() == Os::Mac && !update::is_staged(p) && !test_home() {
         let build = |r: &Path| fs::read_to_string(r.join("build.txt")).ok().map(|b| b.trim().to_string());
