@@ -406,7 +406,18 @@ function drawNews(news) {
   if (newsAsked) { newsAsked = false; $('news-h').focus({ preventScroll: true }) }
 }
 
-// Leaving: fade, then the tray closes the window.
+// Shown again: the icon keeps this page between opens. Back to how a first draw finds it, so the
+// next render opens it like a new one (grow, focus on the main button).
+window.reopen = function (o) {
+  window.setup(o)
+  root.classList.remove('leaving', 'shown', 'live', 'confirming', 'kbd', 'restarting', 'recovered')
+  void root.offsetHeight // the grow animation plays again
+  asking = null
+  opener = null
+  prev = null
+}
+
+// Leaving: fade, then the tray hides the window.
 window.leave = function () {
   root.classList.add('leaving')
   setTimeout(() => send('close'), 120)

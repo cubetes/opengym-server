@@ -278,6 +278,8 @@ struct PanelWin {
     leaving: bool,
     /// Made visible on the page's first size, so it never shows at a guessed height.
     shown: bool,
+    /// Its page has loaded (said "ready").
+    ready: bool,
 }
 
 impl PanelWin {
@@ -353,7 +355,7 @@ fn open_panel(target: &EventLoopWindowTarget<Ev>, icon: Rect, monitor: Rect, pro
     let view = web_view(&window, PANEL_HTML, true, Some(init), move |m| {
         let _ = proxy.send_event(Ev::Panel(m));
     })?;
-    Ok(PanelWin { view, window, icon, monitor, leaving: false, shown: false })
+    Ok(PanelWin { view, window, icon, monitor, leaving: false, shown: false, ready: false })
 }
 
 /// One of our pages in `window`; its messages go to `to_loop`.
@@ -632,6 +634,14 @@ fn main() {
     let mut current: Option<(Flow, String)> = None;
     let mut last: Option<Box<Seen>> = None;
     let mut panel_win: Option<PanelWin> = None;
+    // The panel between opens: hidden, its page loaded, so the next click shows it at once. Only one
+    // of the two exists at a time (a page's messages don't say which window sent them).
+    let mut spare: Option<PanelWin> = None;
+    // Hides the panel and keeps it for the next click.
+    let park = |w: PanelWin, spare: &mut Option<PanelWin>| {
+        w.window.set_visible(false);
+        *spare = Some(PanelWin { leaving: false, shown: false, ..w });
+    };
     let mut settings_win: Option<SettingsWin> = None;
     // A save's restart is running: its end goes to the settings page.
     let mut saving = false;
@@ -691,10 +701,13 @@ fn main() {
                     std::thread::spawn(move || watch(p, q, proxy, poked));
                 }
                 if ci_panel {
-                    match show_panel(target, None, &proxy) {
+                    match show_panel(target, None, &proxy, &mut spare) {
                         Ok(w) => panel_win = Some(w),
                         Err(e) => fail_panel(&mut panel_failed, tray.as_ref(), &e),
                     }
+                } else if let Ok((icon, monitor)) = panel_spot(target, None) {
+                    // Loaded now, hidden, so the first click is quick too.
+                    spare = new_panel(target, icon, monitor, &proxy).ok();
                 }
             }
             Event::UserEvent(Ev::Seen(seen)) => {
@@ -727,7 +740,8 @@ fn main() {
                     let _ = tray.set_tooltip(Some(format!("openGym Server: {}{ready}", state_text(shown.0))));
                 }
                 last = Some(seen);
-                if let Some(w) = &panel_win {
+                // The kept panel too, so it opens with what is true now.
+                if let Some(w) = panel_win.as_ref().or(spare.as_ref()) {
                     let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                 }
             }
@@ -735,8 +749,13 @@ fn main() {
             Event::UserEvent(Ev::Tray(TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, rect, .. })) if !panel_failed => match panel_win.as_mut() {
                 Some(w) => leave(w, &proxy),
                 None if closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(400)) => {}
-                None => match show_panel(target, Some(rect), &proxy) {
-                    Ok(w) => panel_win = Some(w),
+                None => match show_panel(target, Some(rect), &proxy, &mut spare) {
+                    Ok(w) => {
+                        // Opened again: What's new shows only if it's unread, until asked for again.
+                        news_asked = false;
+                        let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
+                        panel_win = Some(w);
+                    }
                     Err(e) => fail_panel(&mut panel_failed, tray.as_ref(), &e),
                 },
             },
@@ -744,13 +763,15 @@ fn main() {
                 "ready" => {
                     // A new panel: What's new shows only if it's unread, until asked for again.
                     news_asked = false;
-                    if let Some(w) = &panel_win {
+                    if let Some(w) = panel_win.as_mut().or(spare.as_mut()) {
+                        w.ready = true;
                         let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                     }
                 }
                 "close" => {
                     news_asked = false;
-                    if panel_win.take().is_some() {
+                    if let Some(w) = panel_win.take() {
+                        park(w, &mut spare);
                         closed_at = Some(Instant::now());
                     }
                 }
@@ -779,9 +800,13 @@ fn main() {
                 _ => action = Some(m.clone()),
             },
             Event::UserEvent(Ev::NoReady(id)) => {
-                if panel_win.as_ref().is_some_and(|w| w.window.id() == id && !w.shown) {
+                if panel_win.as_ref().is_some_and(|w| w.window.id() == id && !w.ready) {
                     panel_win = None;
                     fail_panel(&mut panel_failed, tray.as_ref(), "its page didn't load");
+                }
+                // A kept one that never loaded: a click makes a new one.
+                if spare.as_ref().is_some_and(|w| w.window.id() == id && !w.ready) {
+                    spare = None;
                 }
                 if settings_win.as_ref().is_some_and(|s| s.window.id() == id && !s.shown) {
                     settings_win = None;
@@ -827,8 +852,8 @@ fn main() {
                 }
             }
             Event::UserEvent(Ev::PanelGone) => {
-                if panel_win.as_ref().is_some_and(|w| w.leaving) {
-                    panel_win = None;
+                if let Some(w) = panel_win.take_if(|w| w.leaving) {
+                    park(w, &mut spare);
                     closed_at = Some(Instant::now());
                 }
             }
@@ -859,8 +884,12 @@ fn main() {
             // The menu's "Install update…" opens the panel, where the question is asked.
             "panel" | "update" => match panel_win.as_mut() {
                 Some(w) => leave(w, &proxy),
-                None => match show_panel(target, None, &proxy) {
-                    Ok(w) => panel_win = Some(w),
+                None => match show_panel(target, None, &proxy, &mut spare) {
+                    Ok(w) => {
+                        news_asked = false;
+                        let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
+                        panel_win = Some(w);
+                    }
                     Err(e) => fail_panel(&mut panel_failed, tray.as_ref(), &e),
                 },
             },
@@ -940,8 +969,9 @@ fn main() {
     });
 }
 
-/// Opens the panel at the icon (`None`: Linux, no icon position: the screen's top-right corner).
-fn show_panel(target: &EventLoopWindowTarget<Ev>, rect: Option<tray_icon::Rect>, proxy: &EventLoopProxy<Ev>) -> Result<PanelWin, String> {
+/// Where the panel goes for a click on the icon at `rect` (`None`: Linux, no icon position: the
+/// screen's top-right corner): the icon and its screen, in logical px.
+fn panel_spot(target: &EventLoopWindowTarget<Ev>, rect: Option<tray_icon::Rect>) -> Result<(Rect, Rect), String> {
     let icon_px = rect.map_or((0.0, 0.0), |r| (r.position.x, r.position.y));
     // macOS gives the icon in its own screen's pixels, which can't say which screen it is on;
     // the mouse (it just clicked the icon) can, in points.
@@ -959,6 +989,25 @@ fn show_panel(target: &EventLoopWindowTarget<Ev>, rect: Option<tray_icon::Rect>,
         w: r.size.width as f64 / scale,
         h: r.size.height as f64 / scale,
     });
+    Ok((icon, monitor))
+}
+
+/// Opens the panel at the icon: the kept one if its page is loaded (a new web view takes a second or
+/// more to start), else a new one.
+fn show_panel(target: &EventLoopWindowTarget<Ev>, rect: Option<tray_icon::Rect>, proxy: &EventLoopProxy<Ev>, spare: &mut Option<PanelWin>) -> Result<PanelWin, String> {
+    let (icon, monitor) = panel_spot(target, rect)?;
+    if let Some(mut w) = spare.take().filter(|w| w.ready) {
+        (w.icon, w.monitor) = (icon, monitor);
+        let from = if panel_origin(icon, (PANEL_W, 360.0), monitor).2 { "bottom" } else { "top" };
+        let os = if cfg!(windows) { "windows" } else if cfg!(target_os = "macos") { "mac" } else { "linux" };
+        // The caller draws the state next; its size makes the window show.
+        let _ = w.view.evaluate_script(&format!("reopen({{os: '{os}', from: '{from}'}})"));
+        return Ok(w);
+    }
+    new_panel(target, icon, monitor, proxy)
+}
+
+fn new_panel(target: &EventLoopWindowTarget<Ev>, icon: Rect, monitor: Rect, proxy: &EventLoopProxy<Ev>) -> Result<PanelWin, String> {
     let w = open_panel(target, icon, monitor, proxy.clone())?;
     let (id, proxy) = (w.window.id(), proxy.clone());
     // Long enough for a first WebView2 start on a slow computer.
