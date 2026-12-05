@@ -9,22 +9,25 @@
 <style>
 :root {
   color-scheme: light dark;
-  --surface: rgba(250, 250, 252, .94); --check: #fafafc; --edge: rgba(0, 0, 0, .10);
-  --fg: #1d1d1f; --fg2: #55555c; --line: rgba(0, 0, 0, .08);
+  --surface: rgba(250, 250, 252, .94); --card: #ffffff; --check: #fafafc; --edge: rgba(0, 0, 0, .10);
+  --fg: #1d1d1f; --fg2: #55555c; --line: rgba(0, 0, 0, .08); --field-edge: rgba(0, 0, 0, .20);
   --btn: rgba(0, 0, 0, .06); --btn-hover: rgba(0, 0, 0, .10); --main-edge: rgba(0, 0, 0, .14);
   --focus: #3f6212; --lime: #a3e635; --on-lime: #0c0e12;
+  --nut: #10b981; --nut-tint: rgba(16, 185, 129, .10); --nut-ink: #047857;
   --band-checking: #f0f0f3; --ink-checking: #55555c;
   --band-ok: #eef7dc; --ink-ok: #3f6212;
   --band-warn: #fff1de; --ink-warn: #9a4a00;
   --band-down: #fde7e4; --ink-down: #b3261e;
-  --spring: cubic-bezier(.2, 1.3, .4, 1);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --spring: cubic-bezier(0.22, 1.28, 0.36, 1);
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --surface: rgba(28, 28, 31, .94); --check: #1c1c1f; --edge: rgba(255, 255, 255, .11);
-    --fg: #f5f5f7; --fg2: #b0b0b7; --line: rgba(255, 255, 255, .08);
+    --surface: rgba(28, 28, 31, .94); --card: #2a2a2e; --check: #1c1c1f; --edge: rgba(255, 255, 255, .11);
+    --fg: #f5f5f7; --fg2: #b0b0b7; --line: rgba(255, 255, 255, .08); --field-edge: rgba(255, 255, 255, .24);
     --btn: rgba(255, 255, 255, .10); --btn-hover: rgba(255, 255, 255, .15); --main-edge: transparent;
     --focus: #a3e635;
+    --nut: #34d399; --nut-tint: rgba(52, 211, 153, .13); --nut-ink: #34d399;
     --band-checking: rgba(255, 255, 255, .06); --ink-checking: #b0b0b7;
     --band-ok: rgba(163, 230, 53, .13); --ink-ok: #a3e635;
     --band-warn: rgba(255, 159, 10, .14); --ink-warn: #ffb366;
@@ -62,8 +65,31 @@ html.leaving .panel { opacity: 0; transition: opacity 120ms ease-out; }
 /* Room on the right for the gear, which sits over the band's corner. */
 .band-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; padding-right: 28px; }
 .gear { position: absolute; top: 14px; right: 14px; z-index: 1; width: 28px; height: 28px; border-radius: 7px; background: transparent; color: var(--fg2); }
+.gear svg { transition: transform 240ms var(--spring); }
 .title { font-size: 18px; font-weight: 700; letter-spacing: -.015em; color: var(--ink); }
 .sub { font-size: 12px; color: var(--fg2); text-wrap: pretty; }
+/* Sister-app tiles (openGym + openNutrition side by side). */
+.apps { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 2px; }
+.apps[hidden] { display: none; }
+.app-tile {
+  display: block; padding: 10px; border-radius: 10px; background: var(--card); border: .5px solid var(--edge);
+  color: var(--fg); text-align: left; transition: border-color 160ms var(--ease-out), background-color 160ms var(--ease-out);
+}
+.app-tile-inner { display: flex; flex-direction: column; gap: 2px; transition: transform 120ms var(--ease-out); pointer-events: none; }
+.app-tile-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; }
+.app-tile-icon { width: 26px; height: 26px; border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; transition: transform 200ms var(--spring); }
+.app-tile[data-app=gym] .app-tile-icon { background: var(--band-ok); color: var(--ink-ok); }
+.app-tile[data-app=nutrition] .app-tile-icon { background: var(--nut-tint); color: var(--nut-ink); }
+.app-tile-arrow { color: var(--fg2); transition: transform 180ms var(--ease-out), color 160ms var(--ease-out); }
+.app-tile-name { font-size: 13px; font-weight: 700; line-height: 1.25; }
+.app-tile-state { font-size: 11.5px; color: var(--fg2); display: inline-flex; align-items: center; gap: 5px; }
+.live-dot { width: 7px; height: 7px; border-radius: 50%; position: relative; flex-shrink: 0; display: inline-block; background: var(--ink-ok); }
+.app-tile[data-app=nutrition][data-kind=ok] .live-dot { background: var(--nut); }
+.app-tile[data-kind=warn] .live-dot { background: var(--ink-warn); }
+.app-tile[data-kind=down] .live-dot { background: var(--ink-down); }
+.app-tile[data-kind=ok] .live-dot::after { content: ""; position: absolute; inset: -2px; border-radius: 50%; background: inherit; opacity: .35; animation: breathe 2.4s ease-in-out infinite; }
+@keyframes breathe { 0%, 100% { transform: scale(1); opacity: .35; } 50% { transform: scale(1.65); opacity: 0; } }
+.app-tile:active .app-tile-inner { transform: scale(.97); transition-duration: 80ms; }
 .mark { flex-shrink: 0; width: 34px; height: 34px; overflow: visible; color: var(--ink); }
 .mark .ring { fill: none; stroke: currentColor; stroke-width: 2.5; }
 /* The fill is a wide stroke: full disc (online), half (partly), none (offline), so the shape tells the state too. */
@@ -115,14 +141,21 @@ button:focus-visible { outline: none; }
 .small { height: 24px; padding: 0 8px; border-radius: 6px; background: var(--btn); font-size: 12px; font-weight: 600; flex-shrink: 0; }
 .foot { display: flex; justify-content: space-between; padding: 2px 4px 0; border-top: .5px solid var(--line); }
 .quiet { height: 28px; padding: 0 6px; background: transparent; color: var(--fg2); font-size: 12px; border-radius: 6px; }
-/* Pressable: lifts under the pointer, squashes when pressed. */
-.main, .second, .small, .gear { transition: transform 120ms ease, background-color 120ms ease, filter 120ms ease; }
-.second:hover, .small:hover { background: var(--btn-hover); transform: translateY(-1px); }
-.gear:hover { background: var(--btn); color: var(--fg); }
+/* Pressable: inner feedback only, so hover never moves the hit target. */
+.main, .second, .small, .gear { transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), filter 140ms var(--ease-out); }
+@media (hover: hover) and (pointer: fine) {
+  .second:hover, .small:hover { background: var(--btn-hover); }
+  .gear:hover { background: var(--btn); color: var(--fg); }
+  .gear:hover svg { transform: rotate(38deg); }
+  .main:hover { filter: brightness(1.04); }
+  .quiet:hover { color: var(--fg); }
+  .app-tile:hover { border-color: var(--field-edge); }
+  .app-tile:hover .app-tile-arrow { transform: translate(2px, -2px); color: var(--fg); }
+  .app-tile:hover .app-tile-icon { transform: scale(1.06); }
+}
 .gear:active { transform: scale(.92); transition-duration: 80ms; }
-.main:hover { filter: brightness(1.04); transform: translateY(-1px); }
-.quiet:hover { color: var(--fg); }
 .main:active, .second:active, .small:active { transform: scale(.97); transition-duration: 80ms; }
+.main[hidden] { display: none; }
 .confirm { display: none; flex-direction: column; gap: 8px; }
 /* What's new after an update: a quiet card until its close button says it was read. */
 .news { position: relative; padding: 10px 12px; border-radius: 10px; background: var(--btn); font-size: 12px; }
@@ -150,10 +183,10 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
   html.live .band, html.live .title, html.live .mark, html.live .mark .pie, html.live .mark .cross,
   html.live.recovered .mark .check { transition-duration: 120ms; }
   .swap, .facts .glow, html.confirming .confirm { animation: fade 120ms ease-out; }
-  .mark .ripple.go, html.restarting .mark .spin { animation: none; }
-  .main, .second, .small, .gear, html.kbd.live .focus-ring { transition: none; }
-  .gear:active { transform: none; }
-  .main:hover, .second:hover, .small:hover, .main:active, .second:active, .small:active { transform: none; }
+  .mark .ripple.go, html.restarting .mark .spin, .app-tile[data-kind=ok] .live-dot::after { animation: none; }
+  .main, .second, .small, .gear, .gear svg, .app-tile-arrow, .app-tile-icon, .app-tile-inner, html.kbd.live .focus-ring { transition: none; }
+  .gear:active, .gear:hover svg, .app-tile:hover .app-tile-arrow, .app-tile:hover .app-tile-icon, .app-tile:active .app-tile-inner { transform: none; }
+  .main:active, .second:active, .small:active { transform: none; }
 }
 </style>
 </head>
@@ -180,6 +213,7 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
       <div class="sub" id="sub"></div>
     </div>
   </div>
+  <div class="apps" id="apps" hidden></div>
   <section class="news" id="news" hidden aria-labelledby="news-h">
     <h2 id="news-h" tabindex="-1"></h2>
     <div id="news-body"></div>
@@ -217,6 +251,7 @@ const QUESTIONS = {
   install: [(v) => `Install ${v} now? openGym can't be reached for about a minute.`, 'Install now'],
 }
 const ICON = {
+  gym: 'M6 7v10M18 7v10M3 9v6M21 9v6M6 12h12',
   sync: 'M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4',
   backup: 'M3 5h18v4H3zM5 9v10h14V9M10 13h4',
   phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
@@ -263,11 +298,14 @@ function text(el, v) { if (el.textContent !== v) el.textContent = v }
 let opener = null
 let asking = null
 function updateRow(s) { return s && s.rows.find((r) => r.key === 'update') }
+function primaryButton() {
+  return $('main').hidden && $('apps').firstElementChild ? $('apps').firstElementChild : $('main')
+}
 function press(id, from) {
   if (!HANDLED.includes(id)) return
   if (QUESTIONS[id]) return ask(id, from)
   // The card goes away: focus moves on instead of vanishing with it.
-  if (id === 'news-seen') $('main').focus({ preventScroll: true })
+  if (id === 'news-seen') primaryButton().focus({ preventScroll: true })
   // Asked for: once it's drawn, focus goes to it, so a screen reader reads it out.
   if (id === 'news') newsAsked = true
   send(id)
@@ -286,7 +324,7 @@ function ask(what, from) {
 function cancelAsk() {
   asking = null
   root.classList.remove('confirming')
-  ;(opener && opener.isConnected && opener.offsetParent ? opener : $('main')).focus()
+  ;(opener && opener.isConnected && opener.offsetParent ? opener : primaryButton()).focus()
   size()
 }
 
@@ -326,6 +364,8 @@ window.render = function (s, extra) {
   // While a start or restart runs: what it's doing, and the arc orbits the mark.
   text($('sub'), extra.busy || s.sub)
 
+  drawApps(s.apps || [])
+
   const facts = $('facts')
   const old = new Map([...facts.children].map((el) => [el.dataset.key, el]))
   const rows = s.rows.map((r) => {
@@ -355,7 +395,9 @@ window.render = function (s, extra) {
   drawNews(s.news || [])
 
   const main = $('main')
-  if (prev && prev.main.label !== s.main.label) replay(main, 'swap')
+  const hasApps = !!(s.apps && s.apps.length)
+  main.hidden = hasApps && s.main.id === 'open'
+  if (!main.hidden && prev && prev.main.label !== s.main.label) replay(main, 'swap')
   fill(main, s.main, 15)
   const second = $('second')
   // Kept by action, so the focused button keeps its meaning when the state changes.
@@ -373,12 +415,43 @@ window.render = function (s, extra) {
   if (!prev) {
     root.classList.add('shown')
     // Unread news is the first thing read out; Enter still presses the main button.
-    ;($('news').hidden ? main : $('news-h')).focus({ preventScroll: true })
+    ;($('news').hidden ? primaryButton() : $('news-h')).focus({ preventScroll: true })
     // From the next draw on, changes animate.
     requestAnimationFrame(() => requestAnimationFrame(() => root.classList.add('live')))
   }
   prev = s
   size()
+}
+
+function drawApps(apps) {
+  const wrap = $('apps')
+  wrap.hidden = !apps.length
+  if (!apps.length) { wrap.replaceChildren(); return }
+  const old = new Map([...wrap.children].map((el) => [el.dataset.app, el]))
+  place(wrap, apps.map((a) => {
+    let el = old.get(a.id)
+    if (!el) {
+      el = document.createElement('button'); el.type = 'button'; el.className = 'app-tile'; el.dataset.app = a.id
+      const inner = document.createElement('span'); inner.className = 'app-tile-inner'
+      const head = document.createElement('span'); head.className = 'app-tile-head'
+      const icon = document.createElement('span'); icon.className = 'app-tile-icon'; icon.setAttribute('aria-hidden', 'true')
+      icon.append(svg(ICON[a.id], 15))
+      const arrow = svg(ICON.open, 14); arrow.classList.add('app-tile-arrow')
+      head.append(icon, arrow)
+      const name = document.createElement('span'); name.className = 'app-tile-name'; name.textContent = a.name
+      const st = document.createElement('span'); st.className = 'app-tile-state'
+      const dot = document.createElement('span'); dot.className = 'live-dot'; dot.setAttribute('aria-hidden', 'true')
+      const txt = document.createElement('span'); txt.className = 'app-tile-status'
+      st.append(dot, txt)
+      inner.append(head, name, st)
+      el.append(inner)
+    }
+    el.dataset.kind = a.kind
+    el.dataset.action = a.action.id
+    el.setAttribute('aria-label', `${a.action.label} ${a.name} (${a.status})`)
+    text(el.querySelector('.app-tile-status'), a.status)
+    return el
+  }))
 }
 
 // The What's new card: one release, or several (each under its version), newest first.
@@ -446,7 +519,7 @@ document.addEventListener('keydown', (e) => {
   }
   if (e.key === 'Enter' && !(document.activeElement instanceof HTMLButtonElement)) {
     e.preventDefault()
-    ;(root.classList.contains('confirming') ? $('confirm-now') : $('main')).click()
+    ;(root.classList.contains('confirming') ? $('confirm-now') : primaryButton()).click()
     return
   }
   const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[e.key]
@@ -477,12 +550,16 @@ if (location.hash === '#demo') {
   ]
   const on = { key: 'phone', label: 'Phone', value: 'your-mac.ts.net', action: null }
   const b = (id, label) => ({ id, label })
-  const news = [{ version: '2.0.1', lines: ['New: after an update, a short "What\'s new" note like this one.', 'Better: the release page and this note now say the same thing.'] }]
+  const apps = (nutKind, nutStatus, nutAction) => [
+    { id: 'gym', name: 'openGym', kind: 'ok', status: 'Open', action: b('open', 'Open') },
+    { id: 'nutrition', name: 'openNutrition', kind: nutKind, status: nutStatus, action: nutAction },
+  ]
+  const news = [{ version: '3.0.0', lines: ['New: openNutrition comes built in, to track what you eat.', 'Better: daily backups now save your food log too.'] }]
   const states = [
-    { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('3 minutes ago', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')], news },
-    { kind: 'warn', title: 'Partly running', sub: 'The web page stopped answering at 12:31', rows: rows('3 minutes ago', 'Today', { key: 'phone', label: 'Phone', value: 'Off', action: b('phone', 'Turn on…') }, [{ key: 'update', label: 'Update', value: '1.4.7', action: b('install', 'Install…') }]), main: b('restart', 'Restart the server…'), second: [b('open', 'Open openGym'), b('log', 'Show log')] },
-    { kind: 'down', title: 'Offline', sub: 'Stopped at 12:40 · it retries by itself', rows: rows('2 hours ago', '2026-11-28', { key: 'phone', label: 'Phone', value: 'Unreachable while offline', action: null }), main: b('start', 'Start server'), second: [b('log', 'Show log'), b('open', 'Open openGym')] },
-    { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('just now', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
+    { kind: 'ok', title: 'Online', sub: 'Everything is running', apps: apps('ok', 'Open', b('open-nutrition', 'Open')), rows: rows('3 minutes ago', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')], news },
+    { kind: 'warn', title: 'Partly running', sub: 'openNutrition stopped answering at 12:31', apps: apps('down', 'Stopped', b('nutrition-log', 'Log')), rows: rows('3 minutes ago', 'Today', { key: 'phone', label: 'Phone', value: 'Off', action: b('phone', 'Turn on…') }, [{ key: 'update', label: 'Update', value: '3.0.1', action: b('install', 'Install…') }]), main: b('restart', 'Restart the server…'), second: [b('open', 'Open openGym'), b('log', 'Show log')] },
+    { kind: 'down', title: 'Offline', sub: 'Stopped at 12:40 · it retries by itself', apps: [{ id: 'gym', name: 'openGym', kind: 'down', status: 'Offline', action: b('open', 'Open') }, { id: 'nutrition', name: 'openNutrition', kind: 'down', status: 'Stopped', action: b('nutrition-log', 'Log') }], rows: rows('2 hours ago', '2026-12-04', { key: 'phone', label: 'Phone', value: 'Unreachable while offline', action: null }), main: b('start', 'Start server'), second: [b('log', 'Show log'), b('open', 'Open openGym')] },
+    { kind: 'ok', title: 'Online', sub: 'Everything is running', apps: apps('ok', 'Open', b('open-nutrition', 'Open')), rows: rows('just now', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
   ]
   document.body.style.padding = '40px'
   let i = 0

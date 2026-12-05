@@ -87,6 +87,11 @@ pub fn write_env(p: &Paths, text: &str) -> io::Result<()> {
     write_private(&p.env_file(), text)
 }
 
+/// nutrition.env rewritten in one go (owner-only on Unix), so a crash never leaves half a file.
+pub fn write_nutrition_env(p: &Paths, text: &str) -> io::Result<()> {
+    write_private(&p.nutrition_env(), text)
+}
+
 /// Owner-only on Unix, replaced in one go (a half-written settings file is never read).
 fn write_private(file: &Path, text: &str) -> io::Result<()> {
     let tmp = file.with_extension("new");

@@ -451,17 +451,48 @@ fn open_settings(target: &EventLoopWindowTarget<Ev>, monitor: Rect, proxy: &Even
     Ok(SettingsWin { view, window, monitor, shown: false })
 }
 
-/// The settings page's render call: what openGym uses now.
-fn settings_script(q: &Paths) -> String {
-    format!("render({})", settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default()))
+/// The settings page's render state: openGym, plus openNutrition when set up.
+fn settings_state(q: &Paths) -> serde_json::Value {
+    let mut state = settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default());
+    state["nutrition"] = fs::read_to_string(q.nutrition_env()).ok().map(|t| settings::nutrition_form_state(&t)).unwrap_or(serde_json::Value::Null);
+    state
 }
 
-/// Writes the page's changes into .env (checked again, other lines kept). Err says why nothing changed.
-fn save_settings(q: &Paths, changes: &str) -> Result<(), String> {
-    let file = q.env_file();
-    let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
-    let text = settings::apply_form(&text, changes)?;
-    flows::write_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", file.display()))
+/// The settings page's render call: what openGym (and openNutrition) use now.
+fn settings_script(q: &Paths) -> String {
+    format!("render({})", settings_state(q))
+}
+
+/// Validates then writes the page's changes into .env and nutrition.env (other lines kept).
+fn save_settings(q: &Paths, payload: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The settings page sent something unreadable.".to_string())?;
+    let (og, nut) = match v.as_object() {
+        Some(m) if m.contains_key("opengym") || m.contains_key("nutrition") => (m.get("opengym"), m.get("nutrition")),
+        _ => (Some(&v), None),
+    };
+    let og_text = match og.and_then(|x| x.as_object()).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let file = q.env_file();
+            let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
+            Some(settings::apply_form(&text, &serde_json::to_string(m).unwrap())?)
+        }
+        None => None,
+    };
+    let nut_text = match nut.and_then(|x| x.as_object()).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let file = q.nutrition_env();
+            let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
+            Some(settings::apply_nutrition_form(&text, &serde_json::to_string(m).unwrap())?)
+        }
+        None => None,
+    };
+    if let Some(text) = og_text {
+        flows::write_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", q.env_file().display()))?;
+    }
+    if let Some(text) = nut_text {
+        flows::write_nutrition_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", q.nutrition_env().display()))?;
+    }
+    Ok(())
 }
 
 /// The panel's render call for what the tray last saw.
@@ -849,6 +880,11 @@ fn main() {
                         notify(&format!("Couldn't open the settings file: {e}"));
                     }
                 }
+                "file-nutrition" => {
+                    if let Err(e) = cmd::open_text(&q.nutrition_env()) {
+                        notify(&format!("Couldn't open the nutrition settings file: {e}"));
+                    }
+                }
                 s if s.starts_with("size:") => {
                     let h = s["size:".len()..].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0);
                     if let (Some(w), Some(h)) = (settings_win.as_mut(), h) {
@@ -890,7 +926,7 @@ fn main() {
                 if std::mem::take(&mut saving)
                     && let Some(w) = &settings_win
                 {
-                    let state = settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default());
+                    let state = settings_state(&q);
                     let _ = w.view.evaluate_script(&format!("saved({})", serde_json::json!({ "ok": true, "error": error, "state": state })));
                 }
             }

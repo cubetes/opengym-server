@@ -21,11 +21,22 @@ pub struct Row {
 }
 
 #[derive(Serialize, Debug, PartialEq, Clone)]
+pub struct AppTile {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// ok, warn or down.
+    pub kind: &'static str,
+    pub status: String,
+    pub action: Button,
+}
+
+#[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct PanelState {
     /// checking, ok, warn or down.
     pub kind: &'static str,
     pub title: String,
     pub sub: String,
+    pub apps: Vec<AppTile>,
     pub rows: Vec<Row>,
     pub main: Button,
     pub second: Vec<Button>,
@@ -47,7 +58,7 @@ pub fn clock(t: u64) -> String {
 pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u64>, today: &str, now: u64, news: Vec<News>) -> PanelState {
     let (open, log) = (button("open", "Open openGym"), button("log", "Show log"));
     let Some(s) = s else {
-        return PanelState { kind: "checking", title: "Checking…".into(), sub: String::new(), rows: vec![], main: open, second: vec![log], news };
+        return PanelState { kind: "checking", title: "Checking…".into(), sub: String::new(), apps: vec![], rows: vec![], main: open, second: vec![log], news };
     };
     let row = |key, label, value: String, action| Row { key, label, value, action };
     let phone_row = match (s.state, phone) {
@@ -66,18 +77,29 @@ pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u6
     if let Some(u) = s.update.as_deref().filter(|_| s.update_ready) {
         rows.push(row("update", "Update", u.split('-').next().unwrap_or(u).into(), Some(button("install", "Install…"))));
     }
-    if let Some(n) = &s.nutrition {
+    let apps = if let Some(n) = &s.nutrition {
+        let gym_kind = match s.state {
+            State::Up => "ok",
+            State::Partial => "warn",
+            State::Down => "down",
+        };
+        let gym_status = if s.state == State::Down { "Offline" } else { "Open" };
         // On the phone with openGym but without an address of its own: say so.
         let no_phone = s.phone.is_some() && !s.nutrition_address.as_deref().is_some_and(|a| a.starts_with("https://"));
-        let (value, action) = match n {
-            Nutrition::Up if no_phone => ("Running, no phone address".to_string(), Some(button("open-nutrition", "Open"))),
-            Nutrition::Up => ("Running".into(), Some(button("open-nutrition", "Open"))),
-            Nutrition::NotSetUp => ("Not set up".into(), Some(button("nutrition-setup", "Set up…"))),
-            Nutrition::Down => ("Stopped".into(), Some(button("nutrition-log", "Log"))),
-            Nutrition::Held(_) => ("Waiting for a backup".into(), Some(button("nutrition-log", "Log"))),
+        let (nut_kind, nut_status, nut_action) = match n {
+            Nutrition::Up if no_phone => ("warn", "Local only".to_string(), button("open-nutrition", "Open")),
+            Nutrition::Up => ("ok", "Open".to_string(), button("open-nutrition", "Open")),
+            Nutrition::NotSetUp => ("warn", "Set up…".to_string(), button("nutrition-setup", "Set up…")),
+            Nutrition::Down => ("down", "Stopped".to_string(), button("nutrition-log", "Log")),
+            Nutrition::Held(_) => ("warn", "Backup wait".to_string(), button("nutrition-log", "Log")),
         };
-        rows.push(row("nutrition", "Nutrition", value, action));
-    }
+        vec![
+            AppTile { id: "gym", name: "openGym", kind: gym_kind, status: gym_status.into(), action: button("open", "Open") },
+            AppTile { id: "nutrition", name: "openNutrition", kind: nut_kind, status: nut_status, action: nut_action },
+        ]
+    } else {
+        vec![]
+    };
     rows.push(row("version", "Version", format!("{} · unofficial", status::version_label(s)), None));
     let at = |text: &str| bad_since.map_or(text.to_string(), |t| format!("{text} at {}", clock(t)));
     let (kind, title, sub, main, second) = match s.state {
@@ -91,7 +113,7 @@ pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u6
             vec![log, open],
         ),
     };
-    PanelState { kind, title: title.into(), sub, rows, main, second, news }
+    PanelState { kind, title: title.into(), sub, apps, rows, main, second, news }
 }
 
 #[cfg(test)]
@@ -195,23 +217,28 @@ mod tests {
     }
 
     #[test]
-    fn panel_has_nutrition_row() {
+    fn panel_has_nutrition_apps_strip() {
         let mut s = status(State::Up);
         let p = |s: &Status| panel_state(Some(s), &PhoneStatus::Ready, None, "2026-11-29", NOW, vec![]);
-        assert!(p(&s).rows.iter().all(|r| r.key != "nutrition"), "a copy without openNutrition");
+        assert!(p(&s).apps.is_empty(), "a copy without openNutrition");
         s.nutrition = Some(Nutrition::Up);
         s.phone = None;
-        assert_eq!((row(&p(&s), "nutrition").value.as_str(), &row(&p(&s), "nutrition").action), ("Running", &Some(b("open-nutrition", "Open"))));
+        let state = p(&s);
+        assert_eq!(state.apps.len(), 2);
+        assert_eq!((state.apps[0].id, state.apps[0].kind, state.apps[0].status.as_str()), ("gym", "ok", "Open"));
+        assert_eq!((state.apps[1].id, state.apps[1].kind, state.apps[1].status.as_str(), &state.apps[1].action), ("nutrition", "ok", "Open", &b("open-nutrition", "Open")));
         s.phone = Some("https://m.ts.net".into());
-        assert_eq!(row(&p(&s), "nutrition").value, "Running, no phone address");
+        assert_eq!((p(&s).apps[1].kind, p(&s).apps[1].status.as_str()), ("warn", "Local only"));
         s.nutrition_address = Some("https://m.ts.net:8443".into());
-        assert_eq!(row(&p(&s), "nutrition").value, "Running");
+        assert_eq!((p(&s).apps[1].kind, p(&s).apps[1].status.as_str()), ("ok", "Open"));
         s.nutrition = Some(Nutrition::NotSetUp);
-        assert_eq!(row(&p(&s), "nutrition").action, Some(b("nutrition-setup", "Set up…")));
+        assert_eq!((p(&s).apps[1].kind, p(&s).apps[1].status.as_str(), &p(&s).apps[1].action), ("warn", "Set up…", &b("nutrition-setup", "Set up…")));
+        s.nutrition = Some(Nutrition::Down);
+        assert_eq!((p(&s).apps[1].kind, p(&s).apps[1].status.as_str(), &p(&s).apps[1].action), ("down", "Stopped", &b("nutrition-log", "Log")));
         s.nutrition = Some(Nutrition::Held("x".into()));
-        assert_eq!((row(&p(&s), "nutrition").value.as_str(), &row(&p(&s), "nutrition").action), ("Waiting for a backup", &Some(b("nutrition-log", "Log"))));
+        assert_eq!((p(&s).apps[1].kind, p(&s).apps[1].status.as_str(), &p(&s).apps[1].action), ("warn", "Backup wait", &b("nutrition-log", "Log")));
         let keys: Vec<&str> = p(&s).rows.iter().map(|r| r.key).collect();
-        assert_eq!(keys, ["sync", "backup", "phone", "nutrition", "version"]);
+        assert_eq!(keys, ["sync", "backup", "phone", "version"]);
     }
 
     #[test]
