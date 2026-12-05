@@ -77,8 +77,6 @@ struct Kid {
     args: Vec<OsString>,
     env: Vec<(&'static str, PathBuf)>,
     port: u16,
-    /// PostgreSQL's data folder: it gets a fast shutdown, and a crash's leftovers are cleared first.
-    pg_data: Option<PathBuf>,
     /// Started only once something answers on this port (openNutrition waits for its database).
     after_port: Option<u16>,
     /// Started only once this file exists (set-up has made what the child needs).
@@ -91,53 +89,147 @@ struct Kid {
 
 #[allow(clippy::too_many_arguments)]
 fn new_kid(name: &'static str, log: PathBuf, program: PathBuf, cwd: PathBuf, args: Vec<OsString>, env: Vec<(&'static str, PathBuf)>, port: u16, now: Instant) -> Kid {
-    Kid { name, log, program, cwd, args, env, port, pg_data: None, after_port: None, gate: None, proc: None, since: now, delay: Duration::ZERO, due: now }
+    Kid { name, log, program, cwd, args, env, port, after_port: None, gate: None, proc: None, since: now, delay: Duration::ZERO, due: now }
 }
 
 fn answers(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).is_ok()
 }
 
-/// Exactly how PostgreSQL runs: on this computer only (no socket file: its path would be too long).
-fn postgres_args(data: &Path, port: u16) -> Vec<OsString> {
-    let mut a: Vec<OsString> = vec!["-D".into(), data.into(), "-p".into(), port.to_string().into()];
-    for c in ["listen_addresses=127.0.0.1", "unix_socket_directories=", "jit=off", "shared_buffers=32MB", "max_connections=20"] {
-        a.extend(["-c".into(), c.into()]);
-    }
-    a
+/// How PostgreSQL runs: on this computer only. No socket file on Unix (its path would be too long
+/// here); Windows makes none.
+fn pg_options(port: u16) -> String {
+    let o = format!("-p {port} -c listen_addresses=127.0.0.1 -c jit=off -c shared_buffers=32MB -c max_connections=20");
+    if cfg!(windows) { o } else { o + " -c unix_socket_directories=''" }
+}
+
+fn pg_ctl(pg_ctl: &Path, data: &Path, args: &[&str]) -> Command {
+    let mut c = Command::new(pg_ctl);
+    c.arg("-D").arg(data).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000);
+    c
 }
 
 /// A supervisor killed outright leaves PostgreSQL running, or its pid file behind: stop the first,
 /// remove the second once nothing answers on its port, so the next start isn't refused.
-fn clear_stale_pid(data: &Path, pg_ctl: &Path, port: u16) {
+fn clear_stale_pid(data: &Path, ctl: &Path, port: u16) {
     let pid = data.join("postmaster.pid");
     if !pid.exists() {
         return;
     }
-    let _ = Command::new(pg_ctl).arg("stop").arg("-D").arg(data).args(["-m", "fast", "-w", "-t", "20"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = pg_ctl(ctl, data, &["stop", "-m", "fast", "-w", "-t", "20"]).status();
     if pid.exists() && !answers(port) {
         let _ = fs::remove_file(&pid);
     }
 }
 
+/// PostgreSQL, run through pg_ctl on every system: on Windows only pg_ctl may start it from an
+/// administrator's account (it drops those rights), and so one way of running it is tested everywhere.
+/// pg_ctl returns once it answers; from then on a check every few seconds notices a stop.
+struct Db {
+    data: PathBuf,
+    ctl: PathBuf,
+    log: PathBuf,
+    port: u16,
+    starting: Option<Child>,
+    up: bool,
+    checked: Instant,
+    since: Instant,
+    delay: Duration,
+    due: Instant,
+}
+
+impl Db {
+    fn tick(&mut self, root: &Path) {
+        // Set-up makes the data folder (initdb) after writing nutrition.env.
+        if !self.data.join("PG_VERSION").exists() {
+            return;
+        }
+        if let Some(c) = &mut self.starting {
+            match c.try_wait() {
+                Ok(None) => {}
+                Ok(Some(s)) if s.success() && answers(self.port) => {
+                    self.starting = None;
+                    self.up = true;
+                    self.checked = Instant::now();
+                }
+                Ok(Some(s)) => self.failed(&format!("didn't start ({s})")),
+                Err(e) => self.failed(&format!("didn't start ({e})")),
+            }
+        } else if self.up {
+            if self.checked.elapsed() >= Duration::from_secs(5) {
+                self.checked = Instant::now();
+                if !answers(self.port) {
+                    self.up = false;
+                    self.failed("stopped answering");
+                }
+            }
+        } else if Instant::now() >= self.due {
+            self.start(root);
+        }
+    }
+
+    fn start(&mut self, root: &Path) {
+        self.since = Instant::now();
+        // Still running from before (this supervisor was restarted): keep it.
+        if pg_ctl(&self.ctl, &self.data, &["status"]).status().is_ok_and(|s| s.success()) && answers(self.port) {
+            self.up = true;
+            self.checked = Instant::now();
+            return;
+        }
+        clear_stale_pid(&self.data, &self.ctl, self.port);
+        let taken = root.join("port-taken");
+        if !crate::settings::is_port_free(self.port) {
+            let _ = fs::write(&taken, self.port.to_string());
+            return self.failed(&format!("can't start: another program is using port {}", self.port));
+        }
+        if fs::read_to_string(&taken).is_ok_and(|t| t == self.port.to_string()) {
+            let _ = fs::remove_file(&taken);
+        }
+        if fs::metadata(&self.log).is_ok_and(|m| m.len() > ROTATE_AT) {
+            let _ = fs::rename(&self.log, self.log.with_extension("log.1"));
+        }
+        let mut c = pg_ctl(&self.ctl, &self.data, &["start", "-w", "-t", "120", "-o", &pg_options(self.port)]);
+        c.arg("-l").arg(&self.log);
+        match c.spawn() {
+            Ok(child) => self.starting = Some(child),
+            Err(e) => self.failed(&format!("couldn't start ({e})")),
+        }
+    }
+
+    fn failed(&mut self, how: &str) {
+        self.starting = None;
+        self.delay = next_delay(self.delay, self.since.elapsed());
+        self.due = Instant::now() + self.delay;
+        note(&self.log, &format!("the database {how}; starting it again in {} s", self.delay.as_secs()));
+    }
+
+    /// A fast shutdown: it ends the connections and closes cleanly.
+    fn stop(&mut self) {
+        if let Some(mut c) = self.starting.take() {
+            let _ = c.wait();
+        }
+        if self.data.join("postmaster.pid").exists() {
+            let _ = pg_ctl(&self.ctl, &self.data, &["stop", "-m", "fast", "-w", "-t", "30"]).status();
+        }
+        self.up = false;
+    }
+}
+
 /// PostgreSQL and openNutrition, once set-up has written `nutrition.env`.
-fn nutrition_kids(p: &Paths, now: Instant) -> Vec<Kid> {
-    let Some((app, pg)) = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| crate::settings::nutrition_ports(&t)) else { return vec![] };
+fn nutrition_parts(p: &Paths, now: Instant) -> Option<(Db, Kid)> {
+    let (app, pg) = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| crate::settings::nutrition_ports(&t))?;
     let data = p.nutrition().join("pg");
+    let db = Db { data, ctl: p.postgres("pg_ctl"), log: p.logs.join("postgres.log"), port: pg, starting: None, up: false, checked: now, since: now, delay: Duration::ZERO, due: now };
     let mut env_flag = OsString::from("--env-file=");
     env_flag.push(p.nutrition_env());
-    vec![
-        Kid {
-            pg_data: Some(data.clone()),
-            gate: Some(data.join("PG_VERSION")),
-            ..new_kid("database", p.logs.join("postgres.log"), p.postgres("postgres"), p.nutrition(), postgres_args(&data, pg), vec![], pg, now)
-        },
-        Kid {
-            after_port: Some(pg),
-            gate: Some(p.nutrition().join("catalogue-loaded")),
-            ..new_kid("openNutrition", p.logs.join("nutrition.log"), p.node(), p.nutrition_server(), vec![env_flag, "server.js".into()], vec![], app, now)
-        },
-    ]
+    let kid = Kid {
+        after_port: Some(pg),
+        gate: Some(p.nutrition().join("catalogue-loaded")),
+        ..new_kid("openNutrition", p.logs.join("nutrition.log"), p.node(), p.nutrition_server(), vec![env_flag, "server.js".into()], vec![], app, now)
+    };
+    Some((db, kid))
 }
 
 impl Kid {
@@ -147,9 +239,6 @@ impl Kid {
 
     /// A port held by someone else is named (log + `port-taken` for the status), not fought over.
     fn start(&mut self, root: &Path) {
-        if let Some(data) = &self.pg_data {
-            clear_stale_pid(data, &self.program.with_file_name(format!("pg_ctl{}", std::env::consts::EXE_SUFFIX)), self.port);
-        }
         let taken = root.join("port-taken");
         if !crate::settings::is_port_free(self.port) {
             let _ = fs::write(&taken, self.port.to_string());
@@ -185,19 +274,12 @@ impl Kid {
 
     fn stop(&mut self) {
         let Some(mut c) = self.proc.take() else { return };
-        // PostgreSQL: a fast shutdown (SIGINT; pg_ctl on Windows) ends cleanly; SIGTERM would wait for clients.
         #[cfg(unix)]
         unsafe {
-            libc::kill(c.id() as i32, if self.pg_data.is_some() { libc::SIGINT } else { libc::SIGTERM });
-        }
-        #[cfg(windows)]
-        if let Some(data) = &self.pg_data {
-            let pg_ctl = self.program.with_file_name("pg_ctl.exe");
-            let _ = Command::new(pg_ctl).arg("stop").arg("-D").arg(data).args(["-m", "fast", "-w", "-t", "20"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+            libc::kill(c.id() as i32, libc::SIGTERM);
         }
         let t = Instant::now();
-        let grace = Duration::from_secs(if self.pg_data.is_some() { 20 } else { 5 });
-        while t.elapsed() < grace && matches!(c.try_wait(), Ok(None)) {
+        while t.elapsed() < Duration::from_secs(5) && matches!(c.try_wait(), Ok(None)) {
             sleep(Duration::from_millis(50));
         }
         let _ = c.kill();
@@ -261,14 +343,19 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
             crate::settings::env_port(&text, "WEB_PORT", 8080),
         ),
     ];
-    let opengym = kids.len();
-    kids.extend(nutrition_kids(p, now));
+    let mut db: Option<Db> = None;
     note(&api_log, &format!("starting (process {})", std::process::id()));
     let mut backup_at: Option<Instant> = None;
     while !STOP.load(Ordering::SeqCst) {
         // Set-up (or the first start after an update) may write nutrition.env while this runs.
-        if kids.len() == opengym {
-            kids.extend(nutrition_kids(p, Instant::now()));
+        if db.is_none()
+            && let Some((d, k)) = nutrition_parts(p, Instant::now())
+        {
+            db = Some(d);
+            kids.push(k);
+        }
+        if let Some(d) = &mut db {
+            d.tick(&p.root);
         }
         for k in &mut kids {
             match k.proc.as_mut().map(|c| c.try_wait()) {
@@ -289,6 +376,9 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
     // openNutrition before its database.
     for k in kids.iter_mut().rev() {
         k.stop();
+    }
+    if let Some(d) = &mut db {
+        d.stop();
     }
     note(&api_log, "stopped");
     0
@@ -373,16 +463,16 @@ mod tests {
     }
 
     #[test]
-    fn nutrition_kids_only_when_set_up() {
+    fn nutrition_parts_only_when_set_up() {
         let p = temp("nutrition-kids");
-        assert!(nutrition_kids(&p, Instant::now()).is_empty());
+        assert!(nutrition_parts(&p, Instant::now()).is_none());
         let env = crate::settings::nutrition_env(3100, 5433, "pw", "http://127.0.0.1:3100", "http://127.0.0.1:8080", "", &p.nutrition().join("uploads"), "3.0.0");
         fs::write(p.nutrition_env(), env).unwrap();
-        let k = nutrition_kids(&p, Instant::now());
-        assert_eq!(k.iter().map(|k| (k.name, k.port)).collect::<Vec<_>>(), [("database", 5433), ("openNutrition", 3100)]);
-        assert_eq!(k[0].program, p.postgres("postgres"));
-        assert_eq!(k[1].after_port, Some(5433), "openNutrition waits for the database");
-        assert_eq!(k[1].gate.as_deref(), Some(p.nutrition().join("catalogue-loaded").as_path()));
+        let (db, k) = nutrition_parts(&p, Instant::now()).unwrap();
+        assert_eq!((db.port, db.ctl.clone(), db.data.clone()), (5433, p.postgres("pg_ctl"), p.nutrition().join("pg")));
+        assert_eq!((k.name, k.port), ("openNutrition", 3100));
+        assert_eq!(k.after_port, Some(5433), "openNutrition waits for the database");
+        assert_eq!(k.gate.as_deref(), Some(p.nutrition().join("catalogue-loaded").as_path()));
         fs::remove_dir_all(&p.root).unwrap();
     }
 
@@ -414,12 +504,49 @@ mod tests {
     }
 
     #[test]
-    fn postgres_args_listen_here_only() {
-        let a: Vec<String> = postgres_args(Path::new("/d/pg"), 5433).iter().map(|s| s.to_string_lossy().into_owned()).collect();
-        assert_eq!(
-            a,
-            ["-D", "/d/pg", "-p", "5433", "-c", "listen_addresses=127.0.0.1", "-c", "unix_socket_directories=", "-c", "jit=off", "-c", "shared_buffers=32MB", "-c", "max_connections=20"]
-        );
+    fn postgres_listens_here_only() {
+        let o = pg_options(5433);
+        assert!(o.starts_with("-p 5433 -c listen_addresses=127.0.0.1 -c jit=off -c shared_buffers=32MB -c max_connections=20"), "{o}");
+        assert_eq!(o.ends_with(" -c unix_socket_directories=''"), cfg!(unix), "{o}");
+    }
+
+    /// A real PostgreSQL: `OGS_PG_BIN=<its bin folder> cargo test -- --ignored real_postgres` (CI's package
+    /// step checks the same through package.sh).
+    #[test]
+    #[ignore]
+    fn real_postgres_starts_and_stops() {
+        let bin = PathBuf::from(std::env::var("OGS_PG_BIN").expect("OGS_PG_BIN"));
+        let p = temp("real pg");
+        let data = p.root.join("pg data");
+        fs::write(p.root.join("pw"), "pw\n").unwrap();
+        let ok = Command::new(bin.join("initdb")).arg("-D").arg(&data).arg("--pwfile").arg(p.root.join("pw")).args(["-U", "opennutrition", "-A", "scram-sha-256", "--locale=C"]).stdout(Stdio::null()).status().unwrap();
+        assert!(ok.success());
+        let now = Instant::now();
+        let mut db = Db { data: data.clone(), ctl: bin.join("pg_ctl"), log: p.logs.join("postgres.log"), port: free_port(), starting: None, up: false, checked: now, since: now, delay: Duration::ZERO, due: now };
+        fs::create_dir_all(&p.logs).unwrap();
+        while !db.up {
+            assert!(now.elapsed() < Duration::from_secs(60), "{}", fs::read_to_string(&db.log).unwrap_or_default());
+            db.tick(&p.root);
+            sleep(Duration::from_millis(200));
+        }
+        assert!(answers(db.port));
+        // A restarted supervisor keeps the running database.
+        let mut again = Db { up: false, starting: None, ..db };
+        again.start(&p.root);
+        assert!(again.up && again.starting.is_none());
+        again.stop();
+        assert!(!data.join("postmaster.pid").exists() && !answers(again.port));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn database_waits_for_initdb() {
+        let p = temp("db-wait");
+        let now = Instant::now();
+        let mut db = Db { data: p.root.join("pg"), ctl: p.root.join("no-pg_ctl"), log: p.logs.join("postgres.log"), port: free_port(), starting: None, up: false, checked: now, since: now, delay: Duration::ZERO, due: now };
+        db.tick(&p.root);
+        assert!(db.starting.is_none() && !db.up, "no data folder yet: nothing started");
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     #[test]

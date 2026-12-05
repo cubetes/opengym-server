@@ -99,7 +99,8 @@ cp "$NUT/SOURCE.txt" "$R/SOURCE-openNutrition.txt" && cp "$NUT/LICENSE" "$R/LICE
 # The image library (photo analysis) for this system, as openNutrition's lockfile pins it.
 IMG="$R/server/nutrition/node_modules/@img"
 [ -d "$R/server/nutrition/node_modules/sharp" ] || fail "openNutrition's server has no sharp."
-rm -rf "$IMG" && mkdir -p "$IMG"
+# Only the per-system packages go; @img also holds sharp's own helpers.
+rm -rf "$IMG"/sharp-* && mkdir -p "$IMG"
 "$NODE" -e 'const l = require(process.argv[1]).packages; for (const [k, v] of Object.entries(l)) if (k.startsWith("node_modules/@img/") && k.endsWith("-" + process.argv[2])) console.log(k.slice(18), v.resolved, v.integrity)' \
     "$NUT/package-lock.json" "$SPLAT" > "$TMP/img.txt"
 [ -s "$TMP/img.txt" ] || fail "openNutrition's lockfile has no image library for $SPLAT."
@@ -126,8 +127,10 @@ mkdir -p "$CHK" && printf 'check%s\n' "$$" > "$CHK/pw"
 "$R/postgres/bin/initdb$EXE" -D "$CHK/db" -U opennutrition --pwfile="$CHK/pw" -A scram-sha-256 -E UTF8 --locale=C >"$TMP/initdb.log" 2>&1 \
     || fail "initdb failed: $(tail -3 "$TMP/initdb.log")"
 PGPORT=$("$NODE" -e "const s=require('net').createServer().listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")
-# Started directly, as the app's supervisor does.
-"$R/postgres/bin/postgres$EXE" -D "$CHK/db" -p "$PGPORT" -c listen_addresses=127.0.0.1 -c unix_socket_directories= -c jit=off >"$TMP/pgcheck.log" 2>&1 &
+# Started through pg_ctl, as the app's supervisor does (on Windows only pg_ctl may start it as an administrator).
+OPTS="-p $PGPORT -c listen_addresses=127.0.0.1 -c jit=off"
+[ "$TARGET" = windows-x64 ] || OPTS="$OPTS -c unix_socket_directories=''"
+"$R/postgres/bin/pg_ctl$EXE" -D "$CHK/db" -l "$TMP/pgcheck.log" -w -t 120 -o "$OPTS" start >/dev/null 2>&1 || fail "PostgreSQL didn't start: $(tail -5 "$TMP/pgcheck.log")"
 export PGPASSWORD="check$$"
 psql() { "$R/postgres/bin/psql$EXE" -h 127.0.0.1 -p "$PGPORT" -U opennutrition -qAt "$@"; }
 up=0; for _ in $(seq 60); do psql -d postgres -c 'select 1' >/dev/null 2>&1 && up=1 && break; sleep 0.5; done
