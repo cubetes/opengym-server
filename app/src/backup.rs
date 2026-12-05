@@ -121,6 +121,33 @@ pub fn before_version(p: &Paths, new: &str, dump: Dump) -> Result<(), String> {
     fs::write(p.nutrition().join("version"), new).map_err(|e| e.to_string())
 }
 
+/// Puts openNutrition's database back from a `pg_dump -Fc` file: stops the server, restores into a
+/// fresh database with PostgreSQL alone, then starts the server again, also when the restore failed.
+pub fn restore_nutrition(p: &Paths, file: &Path) -> Result<(), String> {
+    let text = fs::read_to_string(p.nutrition_env()).map_err(|_| "openNutrition isn't set up here.".to_string())?;
+    let (_, port) = crate::settings::nutrition_ports(&text).ok_or("openNutrition's settings have no database address.")?;
+    let readable = std::process::Command::new(p.postgres("pg_restore")).arg("--list").arg(file).output().map_err(|e| format!("Couldn't run pg_restore: {e}"))?;
+    if !readable.status.success() {
+        return Err(format!("{} isn't a backup of openNutrition's database.", file.display()));
+    }
+    crate::autostart::stop(p)?;
+    let (data, ctl) = (p.nutrition().join("pg"), p.postgres("pg_ctl"));
+    let restored = (|| {
+        let mut start = crate::supervisor::pg_ctl(&ctl, &data, &["start", "-w", "-t", "120", "-o", &crate::supervisor::pg_options(port)]);
+        start.arg("-l").arg(p.logs.join("postgres.log"));
+        if !start.status().is_ok_and(|s| s.success()) {
+            return Err(format!("The database didn't start. The log in {} may say why.", p.logs.join("postgres.log").display()));
+        }
+        let run = |tool: &str, args: &[&str]| crate::flows::pg_tool(p, &text, tool, args);
+        run("psql", &["-d", "postgres", "-qAt", "-c", "drop database if exists opennutrition with (force)"])?;
+        run("psql", &["-d", "postgres", "-qAt", "-c", "create database opennutrition"])?;
+        run("pg_restore", &["--no-owner", "-d", "opennutrition", &file.to_string_lossy()]).map(|_| ())
+    })();
+    let _ = crate::supervisor::pg_ctl(&ctl, &data, &["stop", "-m", "fast", "-w", "-t", "30"]).status();
+    let started = crate::autostart::start(p);
+    restored.and(started)
+}
+
 /// The openNutrition version this copy ships, and whether the database already runs it.
 pub fn nutrition_version(p: &Paths) -> (Option<String>, bool) {
     let read = |f: &Path| fs::read_to_string(f).ok().map(|v| v.trim().to_string());
@@ -234,6 +261,16 @@ mod tests {
         assert!(!nutrition_version(&p).1, "never runs the new version without its backup");
         before_version(&p, "0.4.0", &|to: &Path| fs::write(to, "d").map_err(|e| e.to_string())).unwrap();
         assert_eq!(nutrition_version(&p), (Some("0.4.0".into()), true));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn restore_needs_nutrition_and_a_backup() {
+        let p = temp("restore");
+        assert_eq!(restore_nutrition(&p, Path::new("x.dump")), Err("openNutrition isn't set up here.".into()));
+        fs::write(p.nutrition_env(), crate::settings::nutrition_env(3100, 5433, "pw", "", "", "", Path::new("u"), "3.0.0")).unwrap();
+        // Nothing is stopped for a file pg_restore can't run on (here: no PostgreSQL at all).
+        assert!(restore_nutrition(&p, Path::new("x.dump")).is_err());
         fs::remove_dir_all(&p.root).unwrap();
     }
 

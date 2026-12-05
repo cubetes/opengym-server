@@ -348,11 +348,15 @@ jobs:
           # Only a repo without releases has no last one; any other failure stops the release.
           LAST=""
           [ -z "$TAGS" ] || LAST=$(gh release view --json name,tagName --jq '.name + "|" + .tagName')
-          PREV=$(sed -n 's/.*(openGym \([0-9.]*\)).*/\1/p' <<<"$LAST")
+          PREV=$(sed -n 's/.*(openGym \([0-9.]*\)[,)].*/\1/p' <<<"$LAST")
+          # Before 3.0.0 no release ran openNutrition.
+          PREV_N=$(sed -n 's/.*openNutrition \([0-9.]*\)).*/\1/p' <<<"$LAST")
+          NUT=$(cat build/OPENNUTRITION_TAG)
           [ -n "$PREV" ] || PREV=$(sed -n 's/.*|v\([0-9.]*\)-[0-9]*$/\1/p' <<<"$LAST")
           # Every release says what's new in CHANGELOG.md, including a newer openGym.
           NEWS=$(python3 build/changelog.py section "$VERSION") || { echo "::error::Write what's new for $VERSION under '## $VERSION' in CHANGELOG.md."; exit 1; }
           if [ "$PREV" != "${TAG#v}" ] && ! grep -qF "runs openGym ${TAG#v}." <<<"$NEWS"; then echo "::error::$VERSION runs openGym ${TAG#v}: add '- New: runs openGym ${TAG#v}.' to its section in CHANGELOG.md."; exit 1; fi
+          if [ "$PREV_N" != "${NUT#v}" ] && ! grep -qF "runs openNutrition ${NUT#v}." <<<"$NEWS"; then echo "::error::$VERSION runs openNutrition ${NUT#v}: add '- New: runs openNutrition ${NUT#v}.' to its section in CHANGELOG.md."; exit 1; fi
           echo "PREV_OPENGYM=$PREV" >> "$GITHUB_ENV"
       - name: Checksums
         run: |
@@ -378,12 +382,12 @@ jobs:
         run: |
           # The release is named after the packages, so the app always finds its own file in it.
           BUILD=$(find out -name '*-linux-x64.tar.gz' -exec basename {} \; | sed -n 's/^openGym-Server-\(.*\)-linux-x64\.tar\.gz$/\1/p')
-          VERSION=${BUILD%-*} OPENGYM=${TAG#v}
+          VERSION=${BUILD%-*} OPENGYM=${TAG#v} NUTRITION=$(sed 's/^v//' build/OPENNUTRITION_TAG)
           [ "$BUILD" = "$VERSION-$GITHUB_RUN_NUMBER" ] || { echo "::error::Unexpected package name: $BUILD"; exit 1; }
           # What's new: this version's lines in CHANGELOG.md (the app shows the same after an update).
           NEWS=$(python3 build/changelog.py section "$VERSION")
           # perl, not sed: the notes are free text (slashes, ampersands).
-          NEWS="$NEWS" VERSION="$VERSION" OPENGYM="$OPENGYM" BUILD="$BUILD" perl -pe 's/\{(NEWS|VERSION|OPENGYM|BUILD)\}/$ENV{$1}/g' build/release-notes.md > "$RUNNER_TEMP/notes.md"
+          NEWS="$NEWS" VERSION="$VERSION" OPENGYM="$OPENGYM" NUTRITION="$NUTRITION" BUILD="$BUILD" perl -pe 's/\{(NEWS|VERSION|OPENGYM|NUTRITION|BUILD)\}/$ENV{$1}/g' build/release-notes.md > "$RUNNER_TEMP/notes.md"
           grep -q '{[A-Z]*}' "$RUNNER_TEMP/notes.md" && { echo "::error::A placeholder is left in the notes."; exit 1; }
           cat "$RUNNER_TEMP/notes.md"
-          gh release create "v$BUILD" out/* --target "$GITHUB_SHA" --title "openGym Server $VERSION (openGym $OPENGYM)" --notes-file "$RUNNER_TEMP/notes.md" --latest
+          gh release create "v$BUILD" out/* --target "$GITHUB_SHA" --title "openGym Server $VERSION (openGym $OPENGYM, openNutrition $NUTRITION)" --notes-file "$RUNNER_TEMP/notes.md" --latest

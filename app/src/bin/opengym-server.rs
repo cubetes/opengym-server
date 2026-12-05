@@ -10,13 +10,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HELP: &str = "openGym Server (unofficial): runs openGym on this computer.
+const HELP: &str = "openGym Server (unofficial): runs openGym and openNutrition on this computer.
 
   opengym-server setup [--headless|--local] [--yes]   first run: settings, start entry, pictures
   opengym-server status [--json]     running? version, last sync, last backup, phone address, update
   opengym-server start | stop | restart
   opengym-server logs [-f]           print the server log (-f: keep following it)
   opengym-server backup              make today's copy of your data now
+  opengym-server restore-nutrition <file>.dump   put openNutrition's database back from a backup
   opengym-server phone on [--yes]    phone access through Tailscale Serve
   opengym-server update              install the newest release (or, after new app files are in place, restart onto them);
                                      on Windows it continues in a window of its own
@@ -357,6 +358,7 @@ fn main() {
         ["logs"] => logs(&q, false),
         ["logs", "-f"] => logs(&q, true),
         ["backup"] => backup_now(&q),
+        ["restore-nutrition", file] => said(backup::restore_nutrition(&q, Path::new(file)), "openNutrition's database is back from the backup, and the server is running again."),
         ["phone", "on", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::phone(&q, y), y)),
         ["update", flags @ ..] => update(&p, flags),
         ["uninstall", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::uninstall(&q), y)),

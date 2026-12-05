@@ -2,6 +2,13 @@
 
 What changed in each release of openGym Server, newest first.
 
+## 3.0.0
+- New: openNutrition comes built in, to track what you eat. Open it from the panel, or on your phone.
+- New: about 13,600 foods are ready from the start, and barcodes are looked up online.
+- New: openGym and openNutrition can link up: openGym shows your nutrition, openNutrition reads your body weight.
+- Better: the daily backup now saves your food log too, and openNutrition is backed up before every update.
+- New: runs openNutrition 0.3.0.
+
 ## 2.0.1
 - New: after an update, a short "What's new" note like this one.
 - Better: the release page and this note now say the same thing.

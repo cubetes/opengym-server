@@ -100,12 +100,12 @@ pub(crate) fn port_answers(port: u16) -> bool {
 
 /// How PostgreSQL runs: on this computer only. No socket file on Unix (its path would be too long
 /// here); Windows makes none.
-fn pg_options(port: u16) -> String {
+pub(crate) fn pg_options(port: u16) -> String {
     let o = format!("-p {port} -c listen_addresses=127.0.0.1 -c jit=off -c shared_buffers=32MB -c max_connections=20");
     if cfg!(windows) { o } else { o + " -c unix_socket_directories=''" }
 }
 
-fn pg_ctl(pg_ctl: &Path, data: &Path, args: &[&str]) -> Command {
+pub(crate) fn pg_ctl(pg_ctl: &Path, data: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(pg_ctl);
     c.arg("-D").arg(data).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
