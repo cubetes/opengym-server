@@ -2,7 +2,7 @@ openGym Server {VERSION} runs [openGym {OPENGYM}](https://github.com/DuarteSanto
 
 ## What's new
 
-- **openGym {OPENGYM}.** What changed in openGym is in [its own release notes](https://github.com/DuarteSantos8/openGym/releases/tag/v{OPENGYM}).
+{NEWS}
 
 | System | Download |
 |---|---|

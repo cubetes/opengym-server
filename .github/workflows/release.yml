@@ -1,6 +1,7 @@
 # Once a day: when openGym has a newer release than the one we build, commit it to main with this
 # app's next patch version (2.0.0 -> 2.0.1), then start build.yml with `release` on. That build
-# publishes a signed release only if every test passes.
+# publishes a signed release only if every test passes. A version on main that isn't released yet
+# (its build failed, or it was raised by hand) is built again, once a day, until it is.
 name: release
 
 on:
@@ -14,6 +15,8 @@ permissions:
 
 jobs:
   check:
+    # Only main is released: run from a branch, this would push that branch's code to main.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     env:
       GH_TOKEN: ${{ github.token }}
@@ -38,5 +41,18 @@ jobs:
             git push -q origin HEAD:main
             gh workflow run build.yml --ref main -f release=true
           else
-            echo "openGym $OURS is the newest."
+            V=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' app/Cargo.toml | head -1)
+            TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+            if grep -q "^v${V//./\\.}-" <<<"$TAGS"; then
+              echo "openGym $OURS is the newest, and openGym Server $V is out."
+            elif gh run list --workflow build.yml --branch main --json status,event --jq '.[] | select(.event == "workflow_dispatch" and .status != "completed")' | grep -q .; then
+              echo "openGym Server $V isn't out yet; a release build is running."
+            else
+              echo "openGym Server $V isn't out yet: building it again."
+              gh workflow run build.yml --ref main -f release=true
+            fi
           fi
+      # GitHub turns a schedule off after 60 days without commits; re-enabling it resets that clock.
+      - name: Keep the daily check on
+        if: always()
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/release.yml/enable"

@@ -171,9 +171,13 @@ version; the release job refuses one that is already out.
 
 `.github/workflows/release.yml` runs once a day. When openGym has a newer release, it commits that
 tag with the next patch version (2.0.0 → 2.0.1) and starts `build.yml` with `release` on; that build
-publishes a release only if every test passes. To release a change to this app by hand, raise the
-version (2.0 → 2.1 for a feature; 3.0 when an update needs care), push, then run `build.yml` on
-`main` with `release` on.
+publishes a release only if every test passes. A version on `main` that isn't released yet (its
+build failed, or it was raised by hand) is built again by the next daily run, until it is out.
+
+To release a change to this app, raise the version (2.0 → 2.1 for a feature; 3.0 when an update
+needs care), write what changed in `build/whats-new/<version>.md`, push, then run `build.yml` on
+`main` with `release` on (or let the daily run do it). A release that doesn't change openGym needs
+that file; the release job refuses one without it.
 
 The release job signs `SHA256SUMS` with the `UPDATE_SIGNING_KEY` secret (an Ed25519 key in PEM). It
 refuses to sign unless that key matches `RELEASE_KEY_HEX` in `app/src/update.rs`, the public key

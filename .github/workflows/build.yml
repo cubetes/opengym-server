@@ -81,6 +81,7 @@ jobs:
   # Install the package, check it like a release, sign up and save a workout, uninstall.
   e2e:
     needs: [prepare, package]
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -203,10 +204,11 @@ jobs:
           UPD=$!
           # The old icon isn't told to quit (the panel's Install… would): like a hung one, the
           # update has to stop it after 30 s.
-          for _ in $(seq 300); do kill -0 "$UPD" 2>/dev/null || break; sleep 1; done
-          CODE=0; wait "$UPD" || CODE=$?
           show() { echo "--- update"; cat "$RUNNER_TEMP/update.out"; echo "--- new icon"; cat "$H/logs/tray.log" 2>/dev/null || true; }
           fail() { echo "::error::$1"; show; exit 1; }
+          for _ in $(seq 300); do kill -0 "$UPD" 2>/dev/null || break; sleep 1; done
+          kill -0 "$UPD" 2>/dev/null && { kill "$UPD"; fail "the update was still running after 300 s"; }
+          CODE=0; wait "$UPD" || CODE=$?
           [ "$CODE" = 0 ] || fail "update exited $CODE"
           if [ "$RUNNER_OS" = Windows ]; then
             tasklist //FI "PID eq $PID" //NH | grep -q opengym-server-tray && fail "the old icon is still running"
@@ -284,6 +286,10 @@ jobs:
   release:
     needs: [prepare, package, e2e, systemd]
     if: inputs.release && github.ref == 'refs/heads/main'
+    # One at a time, so a second release build sees the first one's tag in its Versions check.
+    concurrency:
+      group: release
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -302,7 +308,16 @@ jobs:
         run: |
           [ "$TAG" = "$(cat build/OPENGYM_TAG)" ] || { echo "::error::This builds openGym $TAG but build/OPENGYM_TAG says $(cat build/OPENGYM_TAG). Commit the tag (and a new version in app/Cargo.toml) first."; exit 1; }
           VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' app/Cargo.toml | head -1)
-          ! gh release list --limit 1000 --json tagName --jq '.[].tagName' | grep -q "^v$VERSION-" || { echo "::error::openGym Server $VERSION is already released. Raise the version in app/Cargo.toml."; exit 1; }
+          # On its own line, so a failing gh fails the step instead of passing the check.
+          TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
+          if grep -q "^v${VERSION//./\\.}-" <<<"$TAGS"; then echo "::error::openGym Server $VERSION is already released. Raise the version in app/Cargo.toml."; exit 1; fi
+          # The openGym version of the last release: from its title, or (before 2.0.0) its tag.
+          LAST=$(gh release view --json name,tagName --jq '.name + "|" + .tagName' || true)
+          PREV=$(sed -n 's/.*(openGym \([0-9.]*\)).*/\1/p' <<<"$LAST")
+          [ -n "$PREV" ] || PREV=$(sed -n 's/.*|v\([0-9.]*\)-[0-9]*$/\1/p' <<<"$LAST")
+          # A release that doesn't change openGym says what changed in the app.
+          if [ "$PREV" = "${TAG#v}" ] && [ ! -s "build/whats-new/$VERSION.md" ]; then echo "::error::openGym Server $VERSION doesn't change openGym: write what's new in build/whats-new/$VERSION.md."; exit 1; fi
+          echo "PREV_OPENGYM=$PREV" >> "$GITHUB_ENV"
       - name: Checksums
         run: |
           [ "$(find out -type f | wc -l)" -eq 4 ] || { ls -l out; echo "::error::Expected the 4 packages."; exit 1; }
@@ -329,5 +344,13 @@ jobs:
           BUILD=$(find out -name '*-linux-x64.tar.gz' -exec basename {} \; | sed -n 's/^openGym-Server-\(.*\)-linux-x64\.tar\.gz$/\1/p')
           VERSION=${BUILD%-*} OPENGYM=${TAG#v}
           [ "$BUILD" = "$VERSION-$GITHUB_RUN_NUMBER" ] || { echo "::error::Unexpected package name: $BUILD"; exit 1; }
-          sed -e "s/{VERSION}/$VERSION/g" -e "s/{OPENGYM}/$OPENGYM/g" -e "s/{BUILD}/$BUILD/g" build/release-notes.md > "$RUNNER_TEMP/notes.md"
+          # What's new: the app's own notes for this version, then openGym's when it changed.
+          NEWS=$(cat "build/whats-new/$VERSION.md" 2>/dev/null || true)
+          if [ "$PREV_OPENGYM" != "$OPENGYM" ]; then
+            NEWS=$(printf '%s\n%s' "$NEWS" "- **openGym $OPENGYM.** What changed in openGym is in [its own release notes](https://github.com/DuarteSantos8/openGym/releases/tag/v$OPENGYM).")
+          fi
+          # perl, not sed: the notes are free text (slashes, ampersands).
+          NEWS="$NEWS" VERSION="$VERSION" OPENGYM="$OPENGYM" BUILD="$BUILD" perl -pe 's/\{(NEWS|VERSION|OPENGYM|BUILD)\}/$ENV{$1}/g' build/release-notes.md > "$RUNNER_TEMP/notes.md"
+          grep -q '{[A-Z]*}' "$RUNNER_TEMP/notes.md" && { echo "::error::A placeholder is left in the notes."; exit 1; }
+          cat "$RUNNER_TEMP/notes.md"
           gh release create "v$BUILD" out/* --target "$GITHUB_SHA" --title "openGym Server $VERSION (openGym $OPENGYM)" --notes-file "$RUNNER_TEMP/notes.md" --latest
