@@ -2,7 +2,9 @@
 """CHANGELOG.md for CI: print a release's lines, or record the openGym version a release runs.
 
   changelog.py section <version>           the "- " lines of "## <version>" (exit 1 if missing or empty)
-  changelog.py opengym <version> <x.y.z>   make sure "## <version>" exists and says "runs openGym <x.y.z>"
+  changelog.py runs <version> <app> <x.y.z>  make sure "## <version>" exists and says "runs <app> <x.y.z>"
+                                            (app: openGym or openNutrition)
+  changelog.py opengym <version> <x.y.z>   the same for openGym (older name)
   changelog.py test                        self-checks
 """
 import re
@@ -10,7 +12,6 @@ import sys
 from pathlib import Path
 
 FILE = Path(__file__).resolve().parent.parent / "CHANGELOG.md"
-OPENGYM_LINE = re.compile(r"^- New: runs openGym [0-9][0-9.]*\.$")
 
 
 def block(lines, version):
@@ -31,14 +32,19 @@ def section(text, version):
 
 
 def opengym(text, version, og):
-    want = f"- New: runs openGym {og}."
+    return runs(text, version, "openGym", og)
+
+
+def runs(text, version, app, v):
+    want = f"- New: runs {app} {v}."
+    line = re.compile(rf"^- New: runs {re.escape(app)} [0-9][0-9.]*\.$")
     lines = text.splitlines()
     b = block(lines, version)
     if b is None:
         top = next((i for i, l in enumerate(lines) if l.startswith("## ")), len(lines))
         lines[top:top] = [f"## {version}", want, ""]
     else:
-        old = [i for i in range(*b) if OPENGYM_LINE.match(lines[i])]
+        old = [i for i in range(*b) if line.match(lines[i])]
         if old:
             lines[old[0]] = want
         else:
@@ -67,6 +73,10 @@ def test():
     mine = "# Changelog\n\n## 2.0.2\n- Fixed: d\n- New: runs openGym 1.4.7.\n"
     assert section(opengym(mine, "2.0.2", "1.4.8"), "2.0.2") == ["- Fixed: d", "- New: runs openGym 1.4.8."]
     assert section(opengym("# Changelog\n\n## 2.0.2\n- Fixed: d\n", "2.0.2", "1.4.8"), "2.0.2") == ["- Fixed: d", "- New: runs openGym 1.4.8."]
+    both = runs(runs(log, "3.0.1", "openGym", "1.4.7"), "3.0.1", "openNutrition", "0.3.1")
+    assert section(both, "3.0.1") == ["- New: runs openGym 1.4.7.", "- New: runs openNutrition 0.3.1."], both
+    newer = runs(both, "3.0.1", "openNutrition", "0.3.2")
+    assert section(newer, "3.0.1") == ["- New: runs openGym 1.4.7.", "- New: runs openNutrition 0.3.2."], "replaced, openGym's kept"
     print("ok")
 
 
@@ -80,7 +90,9 @@ def main(args):
         print("\n".join(lines))
         return
     if len(args) == 3 and args[0] == "opengym":
-        FILE.write_text(opengym(FILE.read_text(encoding="utf-8"), args[1], args[2]), encoding="utf-8")
+        args = ["runs", args[1], "openGym", args[2]]
+    if len(args) == 4 and args[0] == "runs" and args[2] in ("openGym", "openNutrition"):
+        FILE.write_text(runs(FILE.read_text(encoding="utf-8"), args[1], args[2], args[3]), encoding="utf-8")
         return
     sys.exit(__doc__)
 

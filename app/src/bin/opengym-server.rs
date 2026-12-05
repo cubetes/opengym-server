@@ -2,7 +2,7 @@
 // `run`, the supervisor the OS starts.
 use opengym_server::flows::{self, Mode};
 use opengym_server::paths::{Os, Paths};
-use opengym_server::status::{self, State};
+use opengym_server::status::{self, Nutrition, State};
 use opengym_server::steps::run_in_terminal;
 use opengym_server::{autostart, backup, cmd, settings, supervisor, update};
 use std::fs;
@@ -10,13 +10,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-const HELP: &str = "openGym Server (unofficial): runs openGym on this computer.
+const HELP: &str = "openGym Server (unofficial): runs openGym and openNutrition on this computer.
 
   opengym-server setup [--headless|--local] [--yes]   first run: settings, start entry, pictures
   opengym-server status [--json]     running? version, last sync, last backup, phone address, update
   opengym-server start | stop | restart
   opengym-server logs [-f]           print the server log (-f: keep following it)
   opengym-server backup              make today's copy of your data now
+  opengym-server restore-nutrition <file>.dump   put openNutrition's database back from a backup
   opengym-server phone on [--yes]    phone access through Tailscale Serve
   opengym-server update              install the newest release (or, after new app files are in place, restart onto them);
                                      on Windows it continues in a window of its own
@@ -56,20 +57,34 @@ fn status(p: &Paths, json: bool) -> i32 {
     }
     println!(
         "{}",
-        match s.state {
-            State::Up => "openGym is running",
-            State::Partial => "openGym is partly running",
-            State::Down if running => "openGym is starting, or not answering",
-            State::Down => "openGym is not running",
+        match (&s.state, &s.problem) {
+            (State::Up, _) => "openGym is running".to_string(),
+            (State::Partial, Some(problem)) => format!("openGym is partly running: {problem}"),
+            (State::Partial, None) => "openGym is partly running".to_string(),
+            (State::Down, _) if running => "openGym is starting, or not answering".to_string(),
+            (State::Down, _) => "openGym is not running".to_string(),
         }
     );
     // The copy whose files are read, not necessarily this program (run from source: no build.txt).
     let app = s.build.as_deref().map_or_else(|| env!("CARGO_PKG_VERSION").to_string(), status::build_label);
-    println!("Version {app} · openGym {} · Unofficial server", s.version);
+    let nut = s.nutrition_version.as_deref().map_or(String::new(), |v| format!(" · openNutrition {v}"));
+    println!("Version {app} · openGym {}{nut} · Unofficial server", s.version);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     println!("Last sync: {}", s.last_sync.map_or("never".into(), |t| status::ago(t, now)));
     println!("Last backup: {}", s.last_backup.as_deref().unwrap_or("none yet"));
     println!("Phone: {}", s.phone.as_deref().unwrap_or("off (turn it on with: opengym-server phone on)"));
+    if let Some(n) = &s.nutrition {
+        let state = match n {
+            Nutrition::Up => match &s.nutrition_address {
+                Some(a) => format!("running ({a})"),
+                None => "running".to_string(),
+            },
+            Nutrition::NotSetUp => "not set up".to_string(),
+            Nutrition::Down => "stopped".to_string(),
+            Nutrition::Held(why) => why.clone(),
+        };
+        println!("Nutrition: {state}");
+    }
     if let Some(u) = s.update {
         // The icon offers Install only once the update is downloaded and checked.
         let how = if s.update_ready { "Install it from the icon, or run" } else { "Run" };
@@ -157,7 +172,9 @@ fn setup(p: &Paths, flags: &[&str]) -> i32 {
         }
     }
     let mode = mode.unwrap_or_else(|| Mode::default_for(Os::current(), &|k| std::env::var(k).ok()));
-    run_in_terminal(&flows::setup(p, mode), yes)
+    let code = run_in_terminal(&flows::setup(p, mode), yes);
+    // openNutrition's set-up is its own flow: openGym is ready even if it fails.
+    if code == 0 && flows::nutrition_needed(p) { run_in_terminal(&flows::nutrition(p), yes) } else { code }
 }
 
 /// `[]`, `--after <pid>` or `--then-icon --after <pid>`: (start the icon after, wait for this pid).
@@ -238,6 +255,11 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     if code != 0 {
         // Never leave the server stopped.
         let _ = autostart::start(&Paths { resources: flows::installed_resources(p), ..p.clone() });
+    }
+    // An icon that starts next sets openNutrition up itself; without one, it's done here. Its result
+    // doesn't fail the update: openGym is updated either way.
+    if code == 0 && !icon && !icon_was_up && flows::nutrition_needed(p) {
+        let _ = run_in_terminal(&flows::nutrition(p), false);
     }
     if icon {
         flows::start_icon(p);
@@ -350,6 +372,7 @@ fn main() {
         ["logs"] => logs(&q, false),
         ["logs", "-f"] => logs(&q, true),
         ["backup"] => backup_now(&q),
+        ["restore-nutrition", file] => said(backup::restore_nutrition(&q, Path::new(file)), "openNutrition's database is back from the backup, and the server is running again."),
         ["phone", "on", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::phone(&q, y), y)),
         ["update", flags @ ..] => update(&p, flags),
         ["uninstall", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::uninstall(&q), y)),

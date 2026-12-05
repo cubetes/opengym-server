@@ -49,6 +49,24 @@ impl Paths {
     pub fn server(&self) -> PathBuf {
         self.resources.join("server")
     }
+    /// openNutrition's data: PostgreSQL's folder (`pg`), uploads and markers.
+    pub fn nutrition(&self) -> PathBuf {
+        self.root.join("nutrition")
+    }
+    pub fn nutrition_env(&self) -> PathBuf {
+        self.root.join("nutrition.env")
+    }
+    pub fn nutrition_server(&self) -> PathBuf {
+        self.server().join("nutrition")
+    }
+    /// The food catalogue, restored into a new database.
+    pub fn catalogue(&self) -> PathBuf {
+        self.resources.join("nutrition-catalogue.dump")
+    }
+    /// A PostgreSQL tool shipped with the app (postgres, initdb, pg_ctl, pg_dump, pg_restore, psql).
+    pub fn postgres(&self, tool: &str) -> PathBuf {
+        self.resources.join("postgres").join("bin").join(format!("{tool}{}", std::env::consts::EXE_SUFFIX))
+    }
     /// A binary of ours: in `Contents/MacOS` inside the Mac app, else beside the resources.
     pub fn exe(&self, name: &str) -> PathBuf {
         let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
@@ -130,6 +148,16 @@ pub fn resources_dir(exe: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn nutrition_paths() {
+        let p = temp("nutrition-paths");
+        assert_eq!(p.nutrition(), p.root.join("nutrition"));
+        assert_eq!(p.nutrition_env(), p.root.join("nutrition.env"));
+        assert_eq!(p.nutrition_server(), p.resources.join("server").join("nutrition"));
+        assert_eq!(p.catalogue(), p.resources.join("nutrition-catalogue.dump"));
+        assert_eq!(p.postgres("pg_dump"), p.resources.join("postgres").join("bin").join(format!("pg_dump{}", std::env::consts::EXE_SUFFIX)));
+    }
 
     // Compare with "/" whatever the host OS, so the Windows table can be tested on a Mac and back.
     fn s(p: &Path) -> String {

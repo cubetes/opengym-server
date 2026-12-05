@@ -21,6 +21,54 @@ FIRST_USER_ADMIN=1
     )
 }
 
+/// openNutrition's own settings file (it reads PORT, SESSION_DAYS, TRUST_PROXY too, so never openGym's).
+#[allow(clippy::too_many_arguments)]
+pub fn nutrition_env(port: u16, pg_port: u16, password: &str, app_url: &str, opengym_url: &str, opengym_origin: &str, uploads: &Path, version: &str) -> String {
+    format!(
+        "# openNutrition settings, written by openGym Server (see openNutrition's docs/CONFIGURATION.md).
+# The phone step rewrites APP_URL. The password is this computer's own; the database only listens here.
+PORT={port}
+HOSTNAME=127.0.0.1
+NODE_ENV=production
+DATABASE_URL=postgres://opennutrition:{password}@127.0.0.1:{pg_port}/opennutrition
+AUTO_MIGRATE=true
+UPLOAD_DIR={}
+APP_URL={app_url}
+OPENGYM_URL={opengym_url}
+INTEGRATION_ORIGINS={opengym_origin}
+REGISTRATION_OPEN=false
+LOGIN_REQUIRED=true
+TRUST_PROXY=true
+NEXT_TELEMETRY_DISABLED=1
+OFF_USER_AGENT=openGym Server/{version} (https://github.com/cubetes/opengym-server)
+",
+        uploads.display()
+    )
+}
+
+/// openNutrition's port and its database's, from `nutrition.env`.
+pub fn nutrition_ports(text: &str) -> Option<(u16, u16)> {
+    let app = env_value(text, "PORT")?.parse().ok()?;
+    let url = env_value(text, "DATABASE_URL")?;
+    let pg = url.rsplit_once('@')?.1.split_once('/')?.0.rsplit_once(':')?.1.parse().ok()?;
+    Some((app, pg))
+}
+
+/// PostgreSQL's port (from 5433) and openNutrition's (from 3100), never one of `taken` (openGym's).
+pub fn choose_nutrition_ports(free: &dyn Fn(u16) -> bool, taken: &[u16]) -> (u16, u16) {
+    let ok = |p: u16| free(p) && !taken.contains(&p);
+    let pg = (5433..).find(|p| ok(*p)).expect("a free port");
+    let app = (3100..).find(|p| ok(*p) && *p != pg).expect("a free port");
+    (pg, app)
+}
+
+/// 32 hex characters from the system's random source: the database password.
+pub fn new_password() -> String {
+    let mut b = [0u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut b).expect("system random source");
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 fn key_rest<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.trim_start_matches('\u{feff}').strip_prefix(key)?.strip_prefix('=')
 }
@@ -77,22 +125,28 @@ pub fn https_origin(host: &str, port: u16) -> String {
     if port == 443 { format!("https://{host}") } else { format!("https://{host}:{port}") }
 }
 
-/// How openGym 1.4.6 reads an option the settings window changes (api/server.js).
+/// How openGym 1.4.6 / openNutrition read an option the settings window changes.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     /// On only for 1, true, yes or on.
     Switch,
     /// Off only for 0, false, no or off.
     SwitchOnByDefault,
+    /// Inverted on/off (COACH_DISABLED=1 means AI Coach is off; unset or 0 means allowed).
+    SwitchInverted,
     /// Days, `min..=max` when saved. openGym uses `unset` for an empty value, `bad` for 0 or a non-number.
     Days { min: u32, max: u32, unset: u32, bad: u32 },
     /// Text up to `max` characters; `unset` when empty.
     Text { max: usize, unset: &'static str },
+    /// Optional text up to `max` characters; empty string clears the setting.
+    OptionalText { max: usize },
     /// off, net or full.
     Addresses,
+    /// none, anthropic, ollama, or openai-compatible.
+    AiProvider,
 }
 
-/// The options the settings window shows, in its order.
+/// The options the settings window shows for openGym, in its order.
 pub const FORM: &[(&str, Kind)] = &[
     ("RP_NAME", Kind::Text { max: 40, unset: "openGym" }),
     ("INVITE_ONLY", Kind::Switch),
@@ -100,22 +154,41 @@ pub const FORM: &[(&str, Kind)] = &[
     ("PASSWORD_LOGIN", Kind::Switch),
     ("SESSION_DAYS", Kind::Days { min: 1, max: 3650, unset: 90, bad: 90 }),
     ("ADMIN_DATA_VIEW", Kind::Switch),
+    ("COACH_DISABLED", Kind::SwitchInverted),
     ("AUDIT_LOG", Kind::SwitchOnByDefault),
     ("AUDIT_DAYS", Kind::Days { min: 0, max: 3650, unset: 90, bad: 0 }),
     ("AUDIT_IP", Kind::Addresses),
+];
+
+/// The options the settings window shows for openNutrition, in its order.
+pub const NUTRITION_FORM: &[(&str, Kind)] = &[
+    ("REGISTRATION_OPEN", Kind::Switch),
+    ("LOGIN_REQUIRED", Kind::SwitchOnByDefault),
+    ("SESSION_DAYS", Kind::Days { min: 1, max: 3650, unset: 30, bad: 30 }),
+    ("OFF_ENABLED", Kind::SwitchOnByDefault),
+    ("DSLD_ENABLED", Kind::SwitchOnByDefault),
+    ("AI_PROVIDER", Kind::AiProvider),
+    ("ANTHROPIC_API_KEY", Kind::OptionalText { max: 256 }),
+    ("ANTHROPIC_MODEL", Kind::OptionalText { max: 80 }),
+    ("OLLAMA_BASE_URL", Kind::OptionalText { max: 200 }),
+    ("OLLAMA_MODEL", Kind::OptionalText { max: 80 }),
+    ("OPENAI_COMPAT_BASE_URL", Kind::OptionalText { max: 200 }),
+    ("OPENAI_COMPAT_API_KEY", Kind::OptionalText { max: 256 }),
+    ("OPENAI_COMPAT_MODEL", Kind::OptionalText { max: 80 }),
 ];
 
 fn is_word(v: &str, words: &[&str]) -> bool {
     words.iter().any(|w| v.eq_ignore_ascii_case(w))
 }
 
-/// The value openGym uses for `kind`, given the .env text (`None` = not set).
+/// The value in force for `kind`, given the .env text (`None` = not set).
 fn in_force(raw: Option<&str>, kind: Kind) -> serde_json::Value {
     use serde_json::json;
     let v = raw.unwrap_or("");
     match kind {
         Kind::Switch => json!(is_word(v, &["1", "true", "yes", "on"])),
         Kind::SwitchOnByDefault => json!(!is_word(v, &["0", "false", "no", "off"])),
+        Kind::SwitchInverted => json!(!is_word(v, &["1", "true", "yes", "on"])),
         Kind::Days { min, bad, .. } if !v.is_empty() => {
             // JavaScript's `+(v) || bad`: 0 and non-numbers fall back; then at least `min`.
             let n = v.trim().parse::<f64>().ok().filter(|n| n.is_finite() && *n != 0.0).unwrap_or(bad as f64);
@@ -124,56 +197,92 @@ fn in_force(raw: Option<&str>, kind: Kind) -> serde_json::Value {
         }
         Kind::Days { unset, .. } => json!(unset),
         Kind::Text { unset, .. } => json!(if v.is_empty() { unset } else { v }),
+        Kind::OptionalText { .. } => json!(v),
         Kind::Addresses if v.eq_ignore_ascii_case("full") => json!("full"),
         Kind::Addresses => json!(if is_word(v, &["1", "true", "yes", "on", "net"]) { "net" } else { "off" }),
+        Kind::AiProvider => {
+            let p = v.trim().to_ascii_lowercase();
+            json!(if matches!(p.as_str(), "anthropic" | "ollama" | "openai-compatible") { p } else { "none".into() })
+        }
     }
 }
 
-/// What the settings window draws: each option as openGym uses it now, and the address.
+/// What the settings window draws for openGym: each option in force, and the address.
 pub fn form_state(env: &str) -> serde_json::Value {
     let values: serde_json::Map<String, serde_json::Value> = FORM.iter().map(|(k, kind)| (k.to_string(), in_force(env_value(env, k).as_deref(), *kind))).collect();
     serde_json::json!({ "values": values, "address": address(env) })
 }
 
+/// What the settings window draws for openNutrition: each option in force, and APP_URL.
+pub fn nutrition_form_state(env: &str) -> serde_json::Value {
+    let values: serde_json::Map<String, serde_json::Value> = NUTRITION_FORM.iter().map(|(k, kind)| (k.to_string(), in_force(env_value(env, k).as_deref(), *kind))).collect();
+    serde_json::json!({ "values": values, "address": env_value(env, "APP_URL").unwrap_or_default() })
+}
+
+fn clean_env_text(key: &str, t: &str, max: usize, allow_empty: bool) -> Result<String, String> {
+    let n = t.chars().count();
+    if (!allow_empty && n == 0) || n > max {
+        return Err(format!("{key} must be {} to {max} characters.", if allow_empty { 0 } else { 1 }));
+    }
+    if n == 0 {
+        return Ok(String::new());
+    }
+    // These would change how the .env line is read (an apostrophe inside a name is fine).
+    if t.chars().any(|c| c.is_control() || matches!(c, '"' | '`' | '\\')) || t.starts_with('\'') || t.ends_with('\'') {
+        return Err(format!("{key} can't hold double quotes, backslashes or line breaks, or start or end with '."));
+    }
+    Ok(if t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) { t.into() } else { format!("\"{t}\"") })
+}
+
 /// One changed value from the settings page, checked, as it goes in .env.
-fn env_text(key: &str, kind: Kind, v: &serde_json::Value) -> Result<String, String> {
+fn env_text(key: &str, kind: Kind, v: &serde_json::Value, bools: (&str, &str)) -> Result<String, String> {
     let bad = || Err(format!("{key} can't be set to {v}."));
     match kind {
-        Kind::Switch | Kind::SwitchOnByDefault => v.as_bool().map_or_else(bad, |on| Ok(if on { "1" } else { "0" }.into())),
+        Kind::Switch | Kind::SwitchOnByDefault => v.as_bool().map_or_else(bad, |on| Ok(if on { bools.0 } else { bools.1 }.into())),
+        Kind::SwitchInverted => v.as_bool().map_or_else(bad, |on| Ok(if on { bools.1 } else { bools.0 }.into())),
         Kind::Days { min, max, .. } => match v.as_u64() {
             Some(n) if (min as u64..=max as u64).contains(&n) => Ok(n.to_string()),
             _ => Err(format!("{key} must be a whole number from {min} to {max}.")),
         },
         Kind::Text { max, .. } => {
-            let t = v.as_str().map(str::trim).unwrap_or_default();
-            let n = t.chars().count();
-            if n == 0 || n > max {
-                return Err(format!("{key} must be 1 to {max} characters."));
-            }
-            // These would change how the .env line is read (an apostrophe inside a name is fine).
-            if t.chars().any(|c| c.is_control() || matches!(c, '"' | '`' | '\\')) || t.starts_with('\'') || t.ends_with('\'') {
-                return Err(format!("{key} can't hold double quotes, backslashes or line breaks, or start or end with '."));
-            }
-            Ok(if t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')) { t.into() } else { format!("\"{t}\"") })
+            let t = v.as_str().map(str::trim).ok_or_else(|| format!("{key} must be 1 to {max} characters."))?;
+            clean_env_text(key, t, max, false)
+        }
+        Kind::OptionalText { max } => {
+            let t = v.as_str().map(str::trim).ok_or_else(|| format!("{key} can't be set to {v}."))?;
+            clean_env_text(key, t, max, true)
         }
         Kind::Addresses => match v.as_str() {
             Some(s @ ("off" | "net" | "full")) => Ok(s.into()),
             _ => bad(),
         },
+        Kind::AiProvider => match v.as_str() {
+            Some(s @ ("none" | "anthropic" | "ollama" | "openai-compatible")) => Ok(s.into()),
+            _ => bad(),
+        },
     }
+}
+
+fn apply_form_with(env: &str, changes: &str, form: &[(&str, Kind)], bools: (&str, &str)) -> Result<String, String> {
+    let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(changes).map_err(|_| "The settings page sent something unreadable.".to_string())?;
+    let mut pairs = Vec::new();
+    for (k, v) in &changes {
+        let (key, kind) = form.iter().find(|(f, _)| f == k).ok_or_else(|| format!("{k} isn't a setting this window changes."))?;
+        pairs.push((*key, env_text(key, *kind, v, bools)?));
+    }
+    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    Ok(set_values(env, &pairs))
 }
 
 /// The .env text with the settings page's changes (`{"KEY": value}`) in place; the other lines kept.
 /// Nothing changes if any value is unknown or out of range.
 pub fn apply_form(env: &str, changes: &str) -> Result<String, String> {
-    let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(changes).map_err(|_| "The settings page sent something unreadable.".to_string())?;
-    let mut pairs = Vec::new();
-    for (k, v) in &changes {
-        let (key, kind) = FORM.iter().find(|(f, _)| f == k).ok_or_else(|| format!("{k} isn't a setting this window changes."))?;
-        pairs.push((*key, env_text(key, *kind, v)?));
-    }
-    let pairs: Vec<(&str, &str)> = pairs.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    Ok(set_values(env, &pairs))
+    apply_form_with(env, changes, FORM, ("1", "0"))
+}
+
+/// The nutrition.env text with openNutrition settings changes in place; the other lines kept.
+pub fn apply_nutrition_form(env: &str, changes: &str) -> Result<String, String> {
+    apply_form_with(env, changes, NUTRITION_FORM, ("true", "false"))
 }
 
 pub fn is_port_free(p: u16) -> bool {
@@ -223,6 +332,44 @@ pub fn is_newer(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nutrition_env_has_every_key() {
+        let e = nutrition_env(3100, 5433, "abc123", "http://127.0.0.1:3100", "http://127.0.0.1:8080", "https://m.ts.net", Path::new("/d/nutrition/uploads"), "3.0.0");
+        for (k, v) in [
+            ("PORT", "3100"),
+            ("HOSTNAME", "127.0.0.1"),
+            ("NODE_ENV", "production"),
+            ("DATABASE_URL", "postgres://opennutrition:abc123@127.0.0.1:5433/opennutrition"),
+            ("AUTO_MIGRATE", "true"),
+            ("UPLOAD_DIR", "/d/nutrition/uploads"),
+            ("APP_URL", "http://127.0.0.1:3100"),
+            ("OPENGYM_URL", "http://127.0.0.1:8080"),
+            ("INTEGRATION_ORIGINS", "https://m.ts.net"),
+            ("REGISTRATION_OPEN", "false"),
+            ("LOGIN_REQUIRED", "true"),
+            ("TRUST_PROXY", "true"),
+            ("NEXT_TELEMETRY_DISABLED", "1"),
+            ("OFF_USER_AGENT", "openGym Server/3.0.0 (https://github.com/cubetes/opengym-server)"),
+        ] {
+            assert_eq!(env_value(&e, k).as_deref(), Some(v), "{k}");
+        }
+        assert!(env_value(&e, "AI_PROVIDER").is_none());
+    }
+
+    #[test]
+    fn nutrition_ports_skip_taken() {
+        let busy = [5433, 3101];
+        let (pg, app) = choose_nutrition_ports(&|p| !busy.contains(&p), &[3100, 8080]);
+        assert_eq!((pg, app), (5434, 3102));
+    }
+
+    #[test]
+    fn password_is_long_and_random() {
+        let (a, b) = (new_password(), new_password());
+        assert_ne!(a, b);
+        assert!(a.len() == 32 && a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+    }
 
     #[test]
     fn default_env_has_keys() {
@@ -372,6 +519,36 @@ mod tests {
         assert!(apply_form("X=1\n", r#"{"INVITE_ONLY": true, "SESSION_DAYS": 0}"#).is_err());
         // 40 characters, not bytes.
         assert!(apply_form("", &format!(r#"{{"RP_NAME": "{}"}}"#, "é".repeat(40))).is_ok());
+    }
+
+    #[test]
+    fn coach_disabled_is_inverted() {
+        assert_eq!(form_state("")["values"]["COACH_DISABLED"], serde_json::json!(true));
+        assert_eq!(form_state("COACH_DISABLED=1")["values"]["COACH_DISABLED"], serde_json::json!(false));
+        assert_eq!(form_state("COACH_DISABLED=0")["values"]["COACH_DISABLED"], serde_json::json!(true));
+        assert_eq!(apply_form("", r#"{"COACH_DISABLED": false}"#).unwrap(), "COACH_DISABLED=1\n");
+        assert_eq!(apply_form("COACH_DISABLED=1\n", r#"{"COACH_DISABLED": true}"#).unwrap(), "COACH_DISABLED=0\n");
+    }
+
+    #[test]
+    fn nutrition_form_reads_and_updates_safely() {
+        let base = "PORT=3100\nDATABASE_URL=postgres://opennutrition:pw@127.0.0.1:5433/opennutrition\nAPP_URL=https://m.ts.net:8443\nREGISTRATION_OPEN=false\nLOGIN_REQUIRED=true\n";
+        let s = nutrition_form_state(base);
+        assert_eq!(s["address"], "https://m.ts.net:8443");
+        assert_eq!(s["values"]["REGISTRATION_OPEN"], serde_json::json!(false));
+        assert_eq!(s["values"]["LOGIN_REQUIRED"], serde_json::json!(true));
+        assert_eq!(s["values"]["SESSION_DAYS"], serde_json::json!(30));
+        assert_eq!(s["values"]["OFF_ENABLED"], serde_json::json!(true));
+        assert_eq!(s["values"]["AI_PROVIDER"], serde_json::json!("none"));
+        let updated = apply_nutrition_form(base, r#"{"REGISTRATION_OPEN": true, "AI_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "sk-test", "ANTHROPIC_MODEL": ""}"#).unwrap();
+        assert!(updated.contains("DATABASE_URL=postgres://opennutrition:pw@127.0.0.1:5433/opennutrition\n"));
+        assert!(updated.contains("REGISTRATION_OPEN=true\n"));
+        assert!(updated.contains("AI_PROVIDER=anthropic\n"));
+        assert!(updated.contains("ANTHROPIC_API_KEY=sk-test\n"));
+        assert!(updated.contains("ANTHROPIC_MODEL=\n"));
+        assert!(apply_nutrition_form(base, r#"{"AI_PROVIDER": "bad"}"#).is_err());
+        assert!(apply_nutrition_form(base, r#"{"SESSION_DAYS": 0}"#).is_err());
+        assert!(apply_nutrition_form(base, r#"{"DATABASE_URL": "x"}"#).is_err());
     }
 
     #[test]

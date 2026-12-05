@@ -189,7 +189,9 @@ fn stop_by_pid(p: &Paths) -> Result<(), String> {
     if let Some(pid) = supervisor::running(&p.root) {
         kill_tree(pid);
     }
-    wait_for(p, |pid| pid.is_none(), "openGym Server didn't stop.".into())
+    let stopped = wait_for(p, |pid| pid.is_none(), "openGym Server didn't stop.".into());
+    supervisor::stop_database(p);
+    stopped
 }
 
 pub fn start(p: &Paths) -> Result<(), String> {
@@ -205,7 +207,9 @@ pub fn stop(p: &Paths) -> Result<(), String> {
         return stop_by_pid(p);
     }
     os::stop(p)?;
-    wait_for(p, |pid| pid.is_none(), "openGym Server didn't stop.".into())
+    let stopped = wait_for(p, |pid| pid.is_none(), "openGym Server didn't stop.".into());
+    supervisor::stop_database(p);
+    stopped
 }
 
 pub fn restart(p: &Paths) -> Result<(), String> {

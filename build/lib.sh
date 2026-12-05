@@ -26,3 +26,19 @@ fetch_node() {
     if [ $ext = zip ]; then unzip -q "$2/$f" -d "$2"; else tar -xzf "$2/$f" -C "$2"; fi
     echo "$2/${f%".$ext"}"
 }
+
+# fetch_postgres <Rust target triple> <dir>
+# Downloads the PostgreSQL that build/POSTGRES names for it, checks its SHA-256, unpacks it and prints
+# the unpacked folder.
+fetch_postgres() {
+    pf="$(dirname "$0")/POSTGRES"
+    [ -f "$pf" ] || pf="$REPO/build/POSTGRES"
+    pv=$(grep -v '^#' "$pf" | head -1)
+    want=$(awk -v t="$1" '$1 == t {print $2}' "$pf")
+    [ -n "$pv" ] && [ -n "$want" ] || fail "build/POSTGRES has no PostgreSQL for $1."
+    f="postgresql-$pv-$1.tar.gz"
+    curl -fsSL "https://github.com/theseus-rs/postgresql-binaries/releases/download/$pv/$f" -o "$2/$f" || fail "couldn't download $f."
+    [ "$(sha256 "$2/$f" | cut -d' ' -f1)" = "$want" ] || fail "$f doesn't match its SHA-256 in build/POSTGRES."
+    tar -xzf "$2/$f" -C "$2" || fail "couldn't unpack $f."
+    echo "$2/postgresql-$pv-$1"
+}

@@ -38,6 +38,50 @@ pub struct Status {
     pub flow_problem: Option<String>,
     /// When partly running: which part stopped answering.
     pub problem: Option<String>,
+    /// openNutrition; None when this copy doesn't ship it.
+    pub nutrition: Option<Nutrition>,
+    /// The openNutrition version this copy ships.
+    pub nutrition_version: Option<String>,
+    /// openNutrition's address (APP_URL): https once it's on the phone.
+    pub nutrition_address: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Nutrition {
+    NotSetUp,
+    Up,
+    Down,
+    /// A new version waits for the backup before it (the reason).
+    Held(String),
+}
+
+/// openNutrition down makes a running server partly running; set-up not done yet isn't a problem.
+fn with_nutrition(state: State, problem: Option<String>, n: Option<&Nutrition>) -> (State, Option<String>) {
+    match (state, n) {
+        (State::Up, Some(Nutrition::Down)) => (State::Partial, Some("openNutrition stopped answering".into())),
+        (State::Up, Some(Nutrition::Held(why))) => (State::Partial, Some(why.clone())),
+        _ => (state, problem),
+    }
+}
+
+fn nutrition(p: &Paths) -> (Option<Nutrition>, Option<String>) {
+    let text = fs::read_to_string(p.nutrition_env()).ok();
+    let address = text.as_deref().and_then(|t| env_value(t, "APP_URL"));
+    if !p.resources.join("NUTRITION_VERSION").exists() {
+        return (None, address);
+    }
+    if !p.nutrition().join("catalogue-loaded").exists() {
+        return (Some(Nutrition::NotSetUp), address);
+    }
+    if !backup::nutrition_version(p).1
+        && let Ok(why) = fs::read_to_string(p.nutrition().join("held"))
+    {
+        return (Some(Nutrition::Held(why.trim().to_string())), address);
+    }
+    let port = text.as_deref().and_then(crate::settings::nutrition_ports).map_or(0, |(app, _)| app);
+    let up = answers(&local_agent(), &format!("http://127.0.0.1:{port}/api/v1/health"));
+    (Some(if up { Nutrition::Up } else { Nutrition::Down }), address)
 }
 
 /// The state from the three checks, and, when partly running, which part failed first.
@@ -88,6 +132,8 @@ pub fn read(p: &Paths) -> Status {
             _ => judge(api, web, remote),
         }
     });
+    let (nutrition, nutrition_address) = if env.is_some() { nutrition(p) } else { (None, None) };
+    let (state, problem) = with_nutrition(state, problem, nutrition.as_ref());
     // shortcut: the version of the files on disk, not of the running process; they differ only
     // between an upgrade and the restart. The server has no version route.
     let version = version(p);
@@ -113,6 +159,9 @@ pub fn read(p: &Paths) -> Status {
         phone,
         flow_problem: flow_problem(&p.root),
         problem,
+        nutrition,
+        nutrition_version: fs::read_to_string(p.resources.join("NUTRITION_VERSION")).ok().map(|v| v.trim().to_string()),
+        nutrition_address,
     }
 }
 
@@ -126,11 +175,12 @@ pub fn ago(then: u64, now: u64) -> String {
     }
 }
 
-/// "2.0.0 · openGym 1.4.6": this app's version, then the openGym version it runs.
+/// "3.0.0 · openGym 1.4.6 · openNutrition 0.3.0": this app's version, then what it runs.
 pub fn version_label(s: &Status) -> String {
     // The copy whose files are read; run from source (no build.txt), this program's own version.
     let app = s.build.as_deref().map_or(env!("CARGO_PKG_VERSION"), |b| b.split_once('-').map_or(b, |(v, _)| v));
-    format!("{app} · openGym {}", s.version)
+    let nutrition = s.nutrition_version.as_deref().map_or(String::new(), |v| format!(" · openNutrition {v}"));
+    format!("{app} · openGym {}{nutrition}", s.version)
 }
 
 /// A build name ("2.0.1-27", as in build.txt and release tags) as "2.0.1 (build 27)".
@@ -183,6 +233,36 @@ fn upstream(root: &Path, now: u64, fetch: &dyn Fn() -> Option<String>) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nutrition_down_is_partial() {
+        assert_eq!(with_nutrition(State::Up, None, Some(&Nutrition::Down)), (State::Partial, Some("openNutrition stopped answering".into())));
+        assert_eq!(with_nutrition(State::Up, None, Some(&Nutrition::Held("Waiting for a backup".into()))), (State::Partial, Some("Waiting for a backup".into())));
+        // openGym's own trouble is named first.
+        assert_eq!(with_nutrition(State::Down, None, Some(&Nutrition::Down)), (State::Down, None));
+    }
+
+    #[test]
+    fn stale_held_ignored_when_version_matches() {
+        let p = temp("stale-held");
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.resources.join("NUTRITION_VERSION"), "0.3.0\n").unwrap();
+        fs::write(p.nutrition().join("catalogue-loaded"), "").unwrap();
+        fs::write(p.nutrition().join("held"), "Waiting for a backup\n").unwrap();
+        fs::write(p.nutrition().join("version"), "0.2.0\n").unwrap();
+        assert_eq!(nutrition(&p).0, Some(Nutrition::Held("Waiting for a backup".into())));
+        // Rolled back to the matching version: stale held marker no longer hides status.
+        fs::write(p.nutrition().join("version"), "0.3.0\n").unwrap();
+        assert!(!matches!(nutrition(&p).0, Some(Nutrition::Held(_))));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn not_set_up_is_not_a_problem() {
+        assert_eq!(with_nutrition(State::Up, None, Some(&Nutrition::NotSetUp)), (State::Up, None));
+        assert_eq!(with_nutrition(State::Up, None, None), (State::Up, None));
+    }
     use crate::paths::temp;
     use std::cell::Cell;
     use std::fs;
@@ -306,6 +386,8 @@ mod tests {
         assert_eq!(version_label(&s), "2.0.0 · openGym 1.4.5");
         s.build = None; // run from source: no build.txt, this program's own version
         assert_eq!(version_label(&s), format!("{} · openGym 1.4.5", env!("CARGO_PKG_VERSION")));
+        s.nutrition_version = Some("0.3.0".into());
+        assert_eq!(version_label(&s), format!("{} · openGym 1.4.5 · openNutrition 0.3.0", env!("CARGO_PKG_VERSION")));
         assert_eq!(build_label("2.0.1-27"), "2.0.1 (build 27)");
         assert_eq!(build_label("odd"), "odd");
         fs::remove_dir_all(&p.root).unwrap();

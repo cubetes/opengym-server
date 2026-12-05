@@ -1,5 +1,5 @@
-# Once a day: when openGym has a newer release than the one we build, commit it to main with this
-# app's next patch version (2.0.0 -> 2.0.1), then start build.yml with `release` on. That build
+# Once a day: when openGym or openNutrition has a newer release than the one we build, commit it to
+# main with this app's next patch version (3.0.0 -> 3.0.1), then start build.yml with `release` on. That build
 # publishes a signed release only if every test passes. A version on main that isn't released yet
 # (its build failed, or it was raised by hand) is built again, once a day, until it is.
 name: release
@@ -22,34 +22,44 @@ jobs:
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
-      - name: Newer openGym?
+      - name: Newer openGym or openNutrition?
         run: |
-          LATEST=$(gh api repos/DuarteSantos8/openGym/releases/latest --jq .tag_name)
-          echo "$LATEST" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::openGym's latest tag looks odd: $LATEST"; exit 1; }
-          OURS=$(cat build/OPENGYM_TAG)
-          if [ "$LATEST" != "$OURS" ] && [ "$(printf '%s\n%s\n' "$OURS" "$LATEST" | sort -V | tail -1)" = "$LATEST" ]; then
+          G=$(gh api repos/DuarteSantos8/openGym/releases/latest --jq .tag_name)
+          N=$(gh api repos/DuarteSantos8/openNutrition/releases/latest --jq .tag_name)
+          for t in "$G" "$N"; do echo "$t" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "::error::A latest tag looks odd: $t"; exit 1; }; done
+          newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | tail -1)" = "$1" ]; }
+          OURS=$(cat build/OPENGYM_TAG) OURS_N=$(cat build/OPENNUTRITION_TAG)
+          NEW_G=""; NEW_N=""
+          newer "$G" "$OURS" && NEW_G=1
+          newer "$N" "$OURS_N" && NEW_N=1
+          if [ -n "$NEW_G$NEW_N" ]; then
             V=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' app/Cargo.toml | head -1)
             [ -n "$V" ] || { echo "::error::Couldn't read the version in app/Cargo.toml."; exit 1; }
             # A version that never came out keeps its number (and its notes); a released one goes up,
-            # and so does one whose release build is already running (that build has the old openGym).
+            # and so does one whose release build is already running (that build has the old versions).
             TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
             RUNNING=$(gh run list --workflow build.yml --branch main --json status,displayTitle --jq '.[] | select(.displayTitle == "Release build" and .status != "completed")')
-            if grep -q "^v${V//./\\.}-" <<<"$TAGS" || [ -n "$RUNNING" ]; then NEXT=${V%.*}.$((${V##*.} + 1)) FILES=3; else NEXT=$V FILES=1; fi
-            echo "openGym $LATEST is out (we build $OURS): releasing openGym Server $NEXT."
-            echo "$LATEST" > build/OPENGYM_TAG
+            if grep -q "^v${V//./\\.}-" <<<"$TAGS" || [ -n "$RUNNING" ]; then NEXT=${V%.*}.$((${V##*.} + 1)) FILES=2; else NEXT=$V FILES=0; fi
+            WHAT=""
+            if [ -n "$NEW_G" ]; then
+              echo "$G" > build/OPENGYM_TAG && python3 build/changelog.py runs "$NEXT" openGym "${G#v}" && FILES=$((FILES + 1)) WHAT="openGym ${G#v}"
+            fi
+            if [ -n "$NEW_N" ]; then
+              echo "$N" > build/OPENNUTRITION_TAG && python3 build/changelog.py runs "$NEXT" openNutrition "${N#v}" && FILES=$((FILES + 1)) WHAT="${WHAT:+$WHAT, }openNutrition ${N#v}"
+            fi
+            echo "Newer: $WHAT. Releasing openGym Server $NEXT."
             perl -0pi -e "s/^version = \"\Q$V\E\"$/version = \"$NEXT\"/m" app/Cargo.toml
             perl -0pi -e "s/(name = \"opengym-server\"\nversion = )\"\Q$V\E\"/\$1\"$NEXT\"/" app/Cargo.lock
-            python3 build/changelog.py opengym "$NEXT" "${LATEST#v}"
             [ "$(git diff --numstat -- . ":!CHANGELOG.md" | wc -l)" -eq "$FILES" ] || { git diff; echo "::error::The version change didn't touch exactly $FILES files."; exit 1; }
             # A push with this token starts no build of its own; the release build below is the one.
-            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "openGym Server $NEXT: openGym ${LATEST#v}"
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "openGym Server $NEXT: $WHAT"
             git push -q origin HEAD:main
             gh workflow run build.yml --ref main -f release=true
           else
             V=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' app/Cargo.toml | head -1)
             TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
             if grep -q "^v${V//./\\.}-" <<<"$TAGS"; then
-              echo "openGym $OURS is the newest, and openGym Server $V is out."
+              echo "openGym $OURS and openNutrition $OURS_N are the newest, and openGym Server $V is out."
             elif gh run list --workflow build.yml --branch main --json status,displayTitle --jq '.[] | select(.displayTitle == "Release build" and .status != "completed")' | grep -q .; then
               echo "openGym Server $V isn't out yet; a release build is running."
             else

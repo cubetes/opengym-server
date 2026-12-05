@@ -8,13 +8,19 @@ const html = readFileSync(new URL('../app/assets/settings.html', import.meta.url
 const script = html.slice(html.indexOf('<script>'), html.lastIndexOf('</script>'))
 const rust = readFileSync(new URL('../app/src/settings.rs', import.meta.url), 'utf8')
 const form = rust.slice(rust.indexOf('pub const FORM'), rust.indexOf('];', rust.indexOf('pub const FORM')))
+const nutForm = rust.slice(rust.indexOf('pub const NUTRITION_FORM'), rust.indexOf('];', rust.indexOf('pub const NUTRITION_FORM')))
 const rustKeys = [...form.matchAll(/\("([A-Z_]+)", Kind::/g)].map((m) => m[1])
+const nutKeys = [...nutForm.matchAll(/\("([A-Z_]+)", Kind::/g)].map((m) => m[1])
+const nutId = (k) => (k === 'SESSION_DAYS' ? 'NUT_SESSION_DAYS' : k)
 
 test('the page shows exactly the settings the tray accepts, in the same order', () => {
   const pageKeys = JSON.parse(script.match(/const KEYS = (\[[^\]]*\])/)[1].replaceAll("'", '"'))
-  assert.ok(rustKeys.length > 0)
+  const pageNutKeys = JSON.parse(script.match(/const NUTRITION_KEYS = (\[[^\]]*\])/)[1].replaceAll("'", '"'))
+  assert.ok(rustKeys.length > 0 && nutKeys.length > 0)
   assert.deepEqual(pageKeys, rustKeys)
+  assert.deepEqual(pageNutKeys, nutKeys)
   for (const k of rustKeys) assert.match(html, new RegExp(`id="${k}"`), `no control for ${k}`)
+  for (const k of nutKeys) assert.match(html, new RegExp(`id="${nutId(k)}"`), `no control for nutrition ${k}`)
 })
 
 test('the page checks days with the same limits as the tray', () => {
@@ -31,11 +37,16 @@ test('every control has a label, and its help is read with it', () => {
     assert.match(html, new RegExp(`<label for="${k}">`), `${k} has no label`)
     assert.match(html, new RegExp(`id="${k}"[^>]*aria-describedby="${k}-help`), `${k} has no description`)
   }
+  for (const k of nutKeys) {
+    const id = nutId(k)
+    assert.match(html, new RegExp(`<label for="${id}">`), `${id} has no label`)
+    assert.match(html, new RegExp(`id="${id}"[^>]*aria-describedby="${id}-help`), `${id} has no description`)
+  }
   assert.match(html, /role="switch"/)
 })
 
 test('every message the tray handles is sent, and the tray\'s calls exist', () => {
-  for (const m of ['ready', 'close', 'admin', 'file']) assert.match(script, new RegExp(`['"]${m}['"]`), `never sends ${m}`)
+  for (const m of ['ready', 'close', 'admin', 'file', 'file-nutrition']) assert.match(script, new RegExp(`['"]${m}['"]`), `never sends ${m}`)
   assert.match(script, /send\('save:' \+ JSON\.stringify\(/)
   assert.match(script, /const h = Math\.ceil\(\$\('page'\)\.offsetHeight\)/)
   assert.match(script, /send\('size:' \+ h\)/)

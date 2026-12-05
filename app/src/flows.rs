@@ -4,7 +4,7 @@ use crate::autostart;
 use crate::cmd;
 use crate::media;
 use crate::paths::{Os, Paths};
-use crate::settings::{choose_ports, env_port, env_value, https_origin, with_origin};
+use crate::settings::{choose_nutrition_ports, choose_ports, env_port, env_value, https_origin, is_port_free, new_password, nutrition_env, nutrition_ports, with_origin};
 use crate::status::{agent, answers, local_agent};
 use crate::steps::{Flow, Step, StepResult};
 use crate::tailscale::{self, PhoneStatus, our_serve_port, serve_port};
@@ -40,6 +40,8 @@ struct Found {
     cli: PathBuf,
     host: String,
     port: u16,
+    /// openNutrition's HTTPS port; 0 when none was free.
+    nutrition_port: u16,
 }
 
 type Shared = Arc<Mutex<Found>>;
@@ -82,13 +84,23 @@ fn wait_up(url: &str, secs: u64, local: bool) -> bool {
 
 /// .env rewritten in one go (owner-only on Unix), so a crash never leaves half a file.
 pub fn write_env(p: &Paths, text: &str) -> io::Result<()> {
-    let tmp = p.root.join(".env.new");
+    write_private(&p.env_file(), text)
+}
+
+/// nutrition.env rewritten in one go (owner-only on Unix), so a crash never leaves half a file.
+pub fn write_nutrition_env(p: &Paths, text: &str) -> io::Result<()> {
+    write_private(&p.nutrition_env(), text)
+}
+
+/// Owner-only on Unix, replaced in one go (a half-written settings file is never read).
+fn write_private(file: &Path, text: &str) -> io::Result<()> {
+    let tmp = file.with_extension("new");
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     io::Write::write_all(&mut o.open(&tmp)?, text.as_bytes())?;
-    fs::rename(&tmp, p.env_file())
+    fs::rename(&tmp, file)
 }
 
 /// The tray compares this with build.txt to tell an update from a first run.
@@ -295,19 +307,38 @@ fn plan_port(cli: &Path, web: u16) -> Result<(u16, bool), String> {
 fn accounts_step(p: &Paths, f: &Shared, assume_yes: bool) -> Step {
     let (p, f) = (p.clone(), f.clone());
     Step::new("Checking for accounts", move |c| {
-        if !tailscale::accounts_exist(&p) || assume_yes || c.confirmed() {
+        if assume_yes || c.confirmed() {
+            return StepResult::Done(None);
+        }
+        let og_has = tailscale::accounts_exist(&p);
+        let nut_env = fs::read_to_string(p.nutrition_env()).ok();
+        let nut_has = nut_env.as_deref().is_some_and(|t| nutrition_accounts(&p, t));
+        if !og_has && !nut_has {
             return StepResult::Done(None);
         }
         let (cli, host) = { let g = f.lock().unwrap(); (g.cli.clone(), g.host.clone()) };
-        let port = match plan_port(&cli, env_port(&env(&p), "WEB_PORT", 8080)) {
-            Ok((port, _)) => port,
-            Err(e) => return StepResult::Failed(e),
+        let Some(s) = tailscale::json(&cli, &["serve", "status", "--json"]) else {
+            return StepResult::Failed("Couldn't read Tailscale Serve settings. Nothing was changed.".into());
         };
-        // Passkeys are tied to the address: no change, nothing to warn about.
-        if env_value(&env(&p), "ORIGIN").as_deref() == Some(https_origin(&host, port).as_str()) {
-            return done("The address stays the same");
+        let web = env_port(&env(&p), "WEB_PORT", 8080);
+        let og_port = our_serve_port(&s, web).or_else(|| serve_port(&s));
+        if og_has && og_port.is_none() {
+            return StepResult::Failed("Tailscale Serve already uses ports 443, 8443 and 10000 here. Nothing was changed.".into());
         }
-        StepResult::NeedsUser { message: "Passkeys made so far stop working; you will need to sign up again.".into(), action: "Continue anyway".into() }
+        // Passkeys are tied to the address: no change, nothing to warn about.
+        let og_moves = og_has && og_port.is_some_and(|port| env_value(&env(&p), "ORIGIN").as_deref() != Some(https_origin(&host, port).as_str()));
+        let nut_moves = nut_has
+            && nut_env.as_deref().and_then(nutrition_ports).is_some_and(|(app, _)| {
+                let port = our_serve_port(&s, app).or_else(|| [443, 8443, 10000].into_iter().find(|pt| s["TCP"].get(pt.to_string()).is_none() && Some(*pt) != og_port));
+                port.is_some_and(|pt| env_value(nut_env.as_deref().unwrap_or_default(), "APP_URL").as_deref() != Some(https_origin(&host, pt).as_str()))
+            });
+        let message = match (og_moves, nut_moves) {
+            (false, false) => return done("The address stays the same"),
+            (true, true) => "Passkeys made so far stop working in openGym and openNutrition; you will need to sign up again.",
+            (true, false) => "Passkeys made so far stop working; you will need to sign up again.",
+            (false, true) => "openNutrition's passkeys made so far stop working; its passwords keep working.",
+        };
+        StepResult::NeedsUser { message: message.into(), action: "Continue anyway".into() }
     })
 }
 
@@ -390,15 +421,12 @@ pub fn setup(p: &Paths, mode: Mode) -> Flow {
 
 pub fn phone_steps(p: &Paths, assume_yes: bool, find: Find) -> Vec<Step> {
     let f = Shared::default();
-    vec![
-        finding_step(p, &f, find),
-        signed_in_step(&f),
-        accounts_step(p, &f, assume_yes),
-        publishing_step(p, &f),
-        saving_step(p, &f),
-        restart_step("Restarting the server", p),
-        address_step(p),
-    ]
+    let mut steps = vec![finding_step(p, &f, find), signed_in_step(&f), accounts_step(p, &f, assume_yes), publishing_step(p, &f), saving_step(p, &f)];
+    if p.nutrition_env().exists() {
+        steps.extend([nutrition_publish_step(p, &f), nutrition_address_step(p, &f)]);
+    }
+    steps.extend([restart_step("Restarting the server", p), address_step(p)]);
+    steps
 }
 
 pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
@@ -406,6 +434,261 @@ pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
     Flow::new("Phone access", phone_steps(p, assume_yes, Box::new(tailscale::current_cli)), &p.root).with_next(move || {
         let o = env_value(&env(&q), "ORIGIN").unwrap_or_default();
         format!("Phone access is on: {o}\nOpen it on your phone (signed in to the same Tailscale) and create your account there.")
+    })
+}
+
+/// openNutrition's settings, written once: its ports, a new database password, openGym's address.
+fn ensure_nutrition_env(p: &Paths) -> Result<String, String> {
+    if let Ok(t) = fs::read_to_string(p.nutrition_env()) {
+        return Ok(t);
+    }
+    let e = env(p);
+    let (api, web) = (env_port(&e, "PORT", 3000), env_port(&e, "WEB_PORT", 8080));
+    let (pg, app) = choose_nutrition_ports(&is_port_free, &[api, web]);
+    let origin = env_value(&e, "ORIGIN").filter(|o| o.starts_with("https://")).unwrap_or_default();
+    let uploads = p.nutrition().join("uploads");
+    let text = nutrition_env(app, pg, &new_password(), &format!("http://127.0.0.1:{app}"), &format!("http://127.0.0.1:{web}"), &origin, &uploads, env!("CARGO_PKG_VERSION"));
+    let fail = |e: io::Error| format!("Couldn't write openNutrition's settings in {}: {e}", p.root.display());
+    fs::create_dir_all(&uploads).map_err(fail)?;
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    io::Write::write_all(&mut o.open(p.nutrition_env()).map_err(fail)?, text.as_bytes()).map_err(fail)?;
+    Ok(text)
+}
+
+/// The database password, from nutrition.env's DATABASE_URL.
+fn nutrition_password(text: &str) -> String {
+    env_value(text, "DATABASE_URL").and_then(|u| Some(u.split_once("opennutrition:")?.1.split_once('@')?.0.to_string())).unwrap_or_default()
+}
+
+/// Runs a shipped PostgreSQL tool against this computer's database; stderr is the error.
+pub(crate) fn pg_tool(p: &Paths, text: &str, tool: &str, args: &[&str]) -> Result<String, String> {
+    let (_, port) = nutrition_ports(text).ok_or("openNutrition's settings have no database address.")?;
+    let out = std::process::Command::new(p.postgres(tool))
+        .args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "opennutrition"])
+        .args(args)
+        .env("PGPASSWORD", nutrition_password(text))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't run {tool}: {e}"))?;
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(format!("{tool}: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
+/// A new PostgreSQL data folder, owned by openNutrition's database user.
+/// Built into `pg.partial` first so the supervisor never starts PostgreSQL mid-initdb.
+fn init_database(p: &Paths, text: &str) -> Result<(), String> {
+    let data = p.nutrition().join("pg");
+    if data.join("PG_VERSION").exists() {
+        return Ok(());
+    }
+    let partial = p.nutrition().join("pg.partial");
+    // initdb wants an empty folder: a failed earlier try leaves one behind.
+    let _ = fs::remove_dir_all(&data);
+    let _ = fs::remove_dir_all(&partial);
+    let pw = p.nutrition().join(".pwfile");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    io::Write::write_all(&mut o.open(&pw).map_err(|e| e.to_string())?, format!("{}\n", nutrition_password(text)).as_bytes()).map_err(|e| e.to_string())?;
+    let out = std::process::Command::new(p.postgres("initdb"))
+        .arg("-D")
+        .arg(&partial)
+        .arg(format!("--pwfile={}", pw.display()))
+        .args(["-U", "opennutrition", "-A", "scram-sha-256", "-E", "UTF8", "--locale=C"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let _ = fs::remove_file(&pw);
+    match out {
+        Ok(o) if o.status.success() => fs::rename(&partial, &data).map_err(|e| format!("Couldn't move the food database into place: {e}")),
+        Ok(o) => {
+            let _ = fs::remove_dir_all(&partial);
+            Err(format!("Couldn't create the food database: {}", String::from_utf8_lossy(&o.stderr).trim()))
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&partial);
+            Err(format!("Couldn't run initdb: {e}"))
+        }
+    }
+}
+
+/// Runs a PostgreSQL tool (name, arguments) and returns its output.
+type PgTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<String, String>;
+
+/// The food catalogue, into a fresh database. The marker is written last, so a failed load is redone.
+fn load_catalogue(p: &Paths, pg: PgTool) -> Result<(), String> {
+    let marker = p.nutrition().join("catalogue-loaded");
+    if marker.exists() {
+        return Ok(());
+    }
+    let version = fs::read_to_string(p.resources.join("NUTRITION_VERSION")).map_err(|_| "This copy of the app has no openNutrition.".to_string())?;
+    let catalogue = p.catalogue().to_string_lossy().into_owned();
+    // openNutrition never ran on it (it waits for the marker), so nothing is lost.
+    pg("psql", &["-d", "postgres", "-qAt", "-c", "drop database if exists opennutrition"])?;
+    pg("psql", &["-d", "postgres", "-qAt", "-c", "create database opennutrition"])?;
+    pg("pg_restore", &["--no-owner", "-d", "opennutrition", &catalogue])?;
+    fs::write(p.nutrition().join("version"), version.trim()).map_err(|e| e.to_string())?;
+    fs::write(&marker, "").map_err(|e| e.to_string())
+}
+
+fn nutrition_settings_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Writing openNutrition's settings", move |_| result(ensure_nutrition_env(&p).map(|_| None)))
+}
+
+/// The HTTPS port openNutrition is (or would be) published on, and whether that entry exists already;
+/// None when 443, 8443 and 10000 are all taken (openGym keeps its own).
+fn plan_nutrition_port(s: &serde_json::Value, app: u16) -> Option<(u16, bool)> {
+    our_serve_port(s, app).map(|port| (port, true)).or_else(|| serve_port(s).map(|port| (port, false)))
+}
+
+fn nutrition_publish_step(p: &Paths, f: &Shared) -> Step {
+    let (p, f) = (p.clone(), f.clone());
+    Step::new("Publishing openNutrition on your Tailscale network", move |_| {
+        let cli = f.lock().unwrap().cli.clone();
+        let Ok(text) = fs::read_to_string(p.nutrition_env()) else { return StepResult::Failed("openNutrition has no settings yet.".into()) };
+        let Some((app, _)) = nutrition_ports(&text) else {
+            return StepResult::Failed("openNutrition has no settings yet.".into());
+        };
+        let Some(s) = tailscale::json(&cli, &["serve", "status", "--json"]) else {
+            return StepResult::Failed("Couldn't read Tailscale Serve settings. Nothing was changed.".into());
+        };
+        let Some((port, ours)) = plan_nutrition_port(&s, app) else {
+            f.lock().unwrap().nutrition_port = 0;
+            return done("No phone address for openNutrition: Tailscale Serve already uses ports 443, 8443 and 10000 here. openGym is unchanged.");
+        };
+        if !ours {
+            let _ = crate::cmd::capture(&cli, &["serve", "--bg", &format!("--https={port}"), &format!("http://127.0.0.1:{app}")], Duration::from_secs(30));
+            if tailscale::json(&cli, &["serve", "status", "--json"]).as_ref().and_then(|s| our_serve_port(s, app)) != Some(port) {
+                return StepResult::Failed("Tailscale wouldn't publish openNutrition. Check that HTTPS is on in your Tailscale admin console.".into());
+            }
+        }
+        f.lock().unwrap().nutrition_port = port;
+        done(format!("Port {port}"))
+    })
+}
+
+/// openNutrition has accounts (its database answers and has users); unknown counts as yes.
+fn nutrition_accounts(p: &Paths, text: &str) -> bool {
+    if !p.nutrition().join("catalogue-loaded").exists() {
+        return false;
+    }
+    pg_tool(p, text, "psql", &["-d", "opennutrition", "-qAt", "-c", "select count(*) from users"]).map_or(true, |n| n.trim() != "0")
+}
+
+/// openNutrition's own address (its passkeys are bound to it) and openGym's, which may read its summary.
+fn nutrition_address_step(p: &Paths, f: &Shared) -> Step {
+    let (p, f) = (p.clone(), f.clone());
+    Step::new("Saving openNutrition's address", move |_| {
+        let (host, port) = { let g = f.lock().unwrap(); (g.host.clone(), g.nutrition_port) };
+        if port == 0 {
+            return done("Skipped: no free port");
+        }
+        let Ok(text) = fs::read_to_string(p.nutrition_env()) else { return StepResult::Failed("openNutrition has no settings yet.".into()) };
+        let opengym = env_value(&env(&p), "ORIGIN").filter(|o| o.starts_with("https://")).unwrap_or_default();
+        let url = https_origin(&host, port);
+        let new = crate::settings::set_values(&text, &[("APP_URL", url.as_str()), ("INTEGRATION_ORIGINS", opengym.as_str())]);
+        match write_private(&p.nutrition_env(), &new) {
+            Ok(()) => done(url),
+            Err(e) => StepResult::Failed(format!("Couldn't save openNutrition's settings: {e}")),
+        }
+    })
+}
+
+fn nutrition_check_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Checking openNutrition's address answers", move |_| {
+        let url = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| env_value(&t, "APP_URL")).unwrap_or_default();
+        if !url.starts_with("https://") {
+            return done("It has no phone address");
+        }
+        if wait_up(&format!("{}/api/v1/health", url.trim_end_matches('/')), 90, false) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed("openNutrition's Tailscale address doesn't answer yet. Try again in a minute.".into())
+        }
+    })
+}
+
+fn food_database_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Setting up the food database", move |_| {
+        // The icon and `opengym-server` may both start this after an update: one at a time.
+        let _ = fs::create_dir_all(p.nutrition());
+        let lock = fs::OpenOptions::new().create(true).truncate(false).write(true).open(p.nutrition().join(".setup.lock"));
+        let Ok(lock) = lock else { return StepResult::Failed(format!("Couldn't write in {}.", p.nutrition().display())) };
+        if lock.try_lock().is_err() {
+            return StepResult::Failed("openNutrition is already being set up. Try again in a minute.".into());
+        }
+        let text = match ensure_nutrition_env(&p).and_then(|t| init_database(&p, &t).map(|()| t)) {
+            Ok(t) => t,
+            Err(e) => return StepResult::Failed(e),
+        };
+        // The supervisor starts PostgreSQL once its folder exists (or start the server if stopped).
+        if !autostart::is_running(&p)
+            && let Err(e) = autostart::start(&p)
+        {
+            return StepResult::Failed(e);
+        }
+        let port = nutrition_ports(&text).map_or(0, |(_, pg)| pg);
+        let t = Instant::now();
+        while !crate::supervisor::port_answers(port) {
+            if t.elapsed() > Duration::from_secs(120) {
+                return StepResult::Failed(format!("The food database didn't start. The log in {} may say why.", p.logs.join("postgres.log").display()));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        match load_catalogue(&p, &|tool, args| pg_tool(&p, &text, tool, args)) {
+            Ok(()) => done("13,000+ foods ready"),
+            Err(e) => StepResult::Failed(format!("Couldn't load the food catalogue: {e}")),
+        }
+    })
+}
+
+fn nutrition_wait_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Starting openNutrition", move |_| {
+        let port = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| nutrition_ports(&t)).map_or(0, |(app, _)| app);
+        // The first start applies its database changes.
+        if wait_up(&format!("http://127.0.0.1:{port}/api/v1/health"), 180, true) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed(format!("openNutrition didn't answer. The log in {} may say why.", p.logs.join("nutrition.log").display()))
+        }
+    })
+}
+
+/// With phone access on, openNutrition is published and gets its address before it first starts, so
+/// no account is ever made under another one.
+pub fn nutrition_steps(p: &Paths, find: Find) -> Vec<Step> {
+    let f = Shared::default();
+    let mut steps = vec![nutrition_settings_step(p)];
+    let phone = env_value(&env(p), "ORIGIN").is_some_and(|o| o.starts_with("https://"));
+    if phone {
+        steps.extend([finding_step(p, &f, find), signed_in_step(&f), nutrition_publish_step(p, &f), nutrition_address_step(p, &f)]);
+    }
+    steps.extend([food_database_step(p), nutrition_wait_step(p)]);
+    if phone {
+        steps.push(nutrition_check_step(p));
+    }
+    steps
+}
+
+/// This copy ships openNutrition and it isn't set up yet.
+pub fn nutrition_needed(p: &Paths) -> bool {
+    let q = installed(p);
+    q.resources.join("NUTRITION_VERSION").exists() && !q.nutrition().join("catalogue-loaded").exists()
+}
+
+/// After set-up or an update that brings openNutrition: its own flow, so openGym never waits on it.
+pub fn nutrition(p: &Paths) -> Flow {
+    let q = installed(p);
+    let r = q.clone();
+    Flow::new("openNutrition", nutrition_steps(&q, Box::new(tailscale::current_cli)), &p.root).with_next(move || {
+        let url = fs::read_to_string(r.nutrition_env()).ok().and_then(|t| env_value(&t, "APP_URL")).unwrap_or_default();
+        format!("openNutrition is running: {url}\nOpen it from the panel, or on your phone (signed in to the same Tailscale).")
     })
 }
 
@@ -491,16 +774,28 @@ fn serve_off_step(p: &Paths, mut find: Find) -> Step {
     let p = p.clone();
     Step::new("Removing phone access", move |_| {
         let Some(cli) = find() else { return done("Tailscale isn't installed") };
-        let Some(web) = env_value(&env(&p), "WEB_PORT").and_then(|v| v.parse::<u16>().ok()) else { return done("Nothing to remove") };
+        let web = env_value(&env(&p), "WEB_PORT").and_then(|v| v.parse::<u16>().ok());
+        let nutrition = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| nutrition_ports(&t)).map(|(app, _)| app);
+        let ours: Vec<u16> = web.into_iter().chain(nutrition).collect();
+        if ours.is_empty() {
+            return done("Nothing to remove");
+        }
         let read = || tailscale::json(&cli, &["serve", "status", "--json"]);
         let Some(s) = read() else { return done("Couldn't read Tailscale's settings; nothing was changed there") };
-        // Only our own entry: someone else's on another port is never touched.
-        let Some(port) = our_serve_port(&s, web) else { return done("It wasn't on") };
-        let _ = crate::cmd::capture(&cli, &["serve", &format!("--https={port}"), "off"], Duration::from_secs(30));
-        if read().is_some_and(|s| our_serve_port(&s, web).is_none()) {
-            StepResult::Done(None)
-        } else {
-            StepResult::Failed(format!("Tailscale still publishes openGym on port {port}. Remove it with: tailscale serve --https={port} off"))
+        // Only our own entries: someone else's on another port is never touched.
+        let published: Vec<u16> = ours.iter().filter_map(|to| our_serve_port(&s, *to)).collect();
+        if published.is_empty() {
+            return done("It wasn't on");
+        }
+        for port in &published {
+            let _ = crate::cmd::capture(&cli, &["serve", &format!("--https={port}"), "off"], Duration::from_secs(30));
+        }
+        match read().map(|s| ours.iter().filter_map(|to| our_serve_port(&s, *to)).collect::<Vec<_>>()) {
+            Some(left) if left.is_empty() => StepResult::Done(None),
+            left => {
+                let port = left.and_then(|l| l.first().copied()).unwrap_or(published[0]);
+                StepResult::Failed(format!("Tailscale still publishes openGym Server on port {port}. Remove it with: tailscale serve --https={port} off"))
+            }
         }
     })
 }
@@ -796,6 +1091,103 @@ mod tests {
 
     fn no_tailscale() -> Find {
         Box::new(|| None)
+    }
+
+    #[test]
+    fn nutrition_flow_titles() {
+        let p = temp("nutrition-titles");
+        assert_eq!(titles(&nutrition_steps(&p, no_tailscale())), ["Writing openNutrition's settings", "Setting up the food database", "Starting openNutrition"]);
+        fs::write(p.env_file(), crate::settings::with_origin(&crate::settings::default_env(3000, 8080), "m.t.ts.net", 443)).unwrap();
+        assert_eq!(
+            titles(&nutrition_steps(&p, no_tailscale())),
+            [
+                "Writing openNutrition's settings",
+                "Finding Tailscale",
+                "Checking Tailscale is signed in with HTTPS on",
+                "Publishing openNutrition on your Tailscale network",
+                "Saving openNutrition's address",
+                "Setting up the food database",
+                "Starting openNutrition",
+                "Checking openNutrition's address answers"
+            ],
+            "published before it first starts"
+        );
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn nutrition_port_never_opengyms() {
+        use serde_json::json;
+        let proxy = |to: u16| json!({"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{to}")}}});
+        let opengym = json!({"TCP": {"443": {}}, "Web": {"m:443": proxy(8080)}});
+        assert_eq!(plan_nutrition_port(&opengym, 3100), Some((8443, false)));
+        let both = json!({"TCP": {"443": {}, "8443": {}}, "Web": {"m:443": proxy(8080), "m:8443": proxy(3100)}});
+        assert_eq!(plan_nutrition_port(&both, 3100), Some((8443, true)), "already ours");
+        let full = json!({"TCP": {"443": {}, "8443": {}, "10000": {}}, "Web": {"m:443": proxy(8080)}});
+        assert_eq!(plan_nutrition_port(&full, 3100), None, "openGym keeps 443; openNutrition gets none");
+    }
+
+    #[test]
+    fn phone_flow_publishes_nutrition_when_set_up() {
+        let p = temp("phone-nutrition");
+        assert!(!titles(&phone_steps(&p, true, no_tailscale())).contains(&"Publishing openNutrition on your Tailscale network"));
+        fs::write(p.nutrition_env(), "PORT=3100\n").unwrap();
+        let t = phone_steps(&p, true, no_tailscale());
+        let t = titles(&t);
+        let at = t.iter().position(|s| *s == "Publishing openNutrition on your Tailscale network").unwrap();
+        assert!(at < t.iter().position(|s| *s == "Restarting the server").unwrap(), "saved before the restart reads it");
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn nutrition_needed_until_loaded() {
+        let p = temp("nutrition-needed");
+        assert!(!nutrition_needed(&p), "this copy has no openNutrition");
+        let q = installed(&p);
+        fs::create_dir_all(&q.resources).unwrap();
+        fs::write(q.resources.join("NUTRITION_VERSION"), "0.3.0").unwrap();
+        assert!(nutrition_needed(&p));
+        fs::create_dir_all(q.nutrition()).unwrap();
+        fs::write(q.nutrition().join("catalogue-loaded"), "").unwrap();
+        assert!(!nutrition_needed(&p));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn nutrition_env_written_once() {
+        let p = temp("nutrition-env");
+        fs::write(p.env_file(), crate::settings::default_env(3000, 8080)).unwrap();
+        let first = ensure_nutrition_env(&p).unwrap();
+        assert_eq!(ensure_nutrition_env(&p).unwrap(), first, "the password stays");
+        assert!(!nutrition_password(&first).is_empty());
+        assert!(p.nutrition().join("uploads").is_dir());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(p.nutrition_env()).unwrap().permissions()) & 0o777, 0o600);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn catalogue_marker_only_after_restore() {
+        let p = temp("catalogue");
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.resources.join("NUTRITION_VERSION"), "0.3.0\n").unwrap();
+        let fails = |tool: &str, _: &[&str]| if tool == "pg_restore" { Err("pg_restore: broken".to_string()) } else { Ok(String::new()) };
+        assert_eq!(load_catalogue(&p, &fails), Err("pg_restore: broken".into()));
+        assert!(!p.nutrition().join("catalogue-loaded").exists());
+        let calls = Mutex::new(vec![]);
+        let works = |tool: &str, args: &[&str]| {
+            calls.lock().unwrap().push(format!("{tool} {}", args.join(" ")));
+            Ok(String::new())
+        };
+        load_catalogue(&p, &works).unwrap();
+        assert!(p.nutrition().join("catalogue-loaded").exists());
+        assert_eq!(fs::read_to_string(p.nutrition().join("version")).unwrap(), "0.3.0");
+        let c = calls.lock().unwrap();
+        assert!(c[2].starts_with("pg_restore --no-owner -d opennutrition "), "{c:?}");
+        drop(c);
+        load_catalogue(&p, &|_, _| Err("not again".into())).unwrap();
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     /// Swaps the bodies that would touch this computer (start entries, the server, the network) for "done".
@@ -1101,6 +1493,60 @@ mod tests {
         // Tailscale says ours is still there after "off": the step fails with the command to run.
         fs::remove_file(p.root.join("calls")).unwrap();
         assert_eq!(run(fake_cli(&p.root, &serve_json(true), &serve_json(true))), 1);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_warns_once_for_nutrition_before_changing_opengym() {
+        let p = temp("flow-phone-nutrition");
+        fs::write(p.env_file(), crate::settings::default_env(3001, 8081)).unwrap();
+        fs::create_dir_all(p.data()).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.nutrition().join("catalogue-loaded"), "").unwrap();
+        fs::write(p.nutrition_env(), crate::settings::nutrition_env(3100, 5433, "pw", "http://127.0.0.1:3100", "http://127.0.0.1:8081", "", &p.nutrition().join("uploads"), "3.0.0")).unwrap();
+        let after = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"10000":{"HTTPS":true}},"Web":{"m.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"m.t.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}},"m.t.ts.net:10000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3100"}}}}}"#;
+        let cli = fake_cli(&p.root, &serve_json(false), after);
+        let system = ["Restarting the server", "Checking the address answers"];
+        let make = || {
+            let c = cli.clone();
+            Flow::new("Phone access", fake(phone_steps(&p, false, Box::new(move || Some(c.clone()))), &system), &p.root)
+        };
+        // Only openNutrition has accounts: warns before changing openGym.
+        let only_nut = make();
+        assert_eq!(run_in_terminal(&only_nut, false), 1);
+        assert_eq!(kinds(&only_nut)[..4], ["done", "done", "needs_user", "waiting"]);
+        assert!(matches!(&only_nut.state().steps[2].state, StepState::NeedsUser { message, .. } if message.contains("openNutrition's passkeys")));
+        assert!(!calls(&p.root).contains("--bg"), "nothing may change before confirmation:\n{}", calls(&p.root));
+        assert!(env(&p).contains("ORIGIN=http://localhost:8081"));
+        // Both have accounts: one confirmation at accounts_step publishes both with no second prompt.
+        fs::write(p.data().join("db.json"), r#"{"users":[{"id":"a"}]}"#).unwrap();
+        let both = make();
+        both.run_from(0);
+        assert!(matches!(&both.state().steps[2].state, StepState::NeedsUser { message, .. } if message.contains("openGym and openNutrition")));
+        both.confirm();
+        assert!(both.state().finished, "{:?}", both.state().steps);
+        assert_eq!(env_value(&env(&p), "ORIGIN").as_deref(), Some("https://m.t.ts.net:8443"));
+        assert_eq!(env_value(&fs::read_to_string(p.nutrition_env()).unwrap(), "APP_URL").as_deref(), Some("https://m.t.ts.net:10000"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_removes_both_serve_entries() {
+        let p = temp("flow-uninstall-both");
+        fs::write(p.env_file(), crate::settings::default_env(3001, 8081)).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.nutrition_env(), crate::settings::nutrition_env(3100, 5433, "pw", "https://m.t.ts.net:10000", "http://127.0.0.1:8081", "https://m.t.ts.net:8443", &p.nutrition().join("uploads"), "3.0.0")).unwrap();
+        let both = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"10000":{"HTTPS":true}},"Web":{"m.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"m.t.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}},"m.t.ts.net:10000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3100"}}}}}"#;
+        let cli = fake_cli(&p.root, both, &serve_json(false));
+        let system = ["Stopping the server", "Removing the start entries", "Removing the app"];
+        let f = Flow::new("Uninstall", fake(uninstall_steps(&p, Box::new(move || Some(cli.clone()))), &system), &p.root);
+        assert_eq!(run_in_terminal(&f, true), 0);
+        let c = calls(&p.root);
+        assert!(c.contains("serve --https=8443 off\n"), "{c}");
+        assert!(c.contains("serve --https=10000 off\n"), "{c}");
+        assert!(!c.contains("--https=443"), "someone else's entry was touched:\n{c}");
         fs::remove_dir_all(&p.root).unwrap();
     }
 }

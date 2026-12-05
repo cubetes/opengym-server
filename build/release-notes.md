@@ -1,4 +1,4 @@
-openGym Server {VERSION} runs [openGym {OPENGYM}](https://github.com/DuarteSantos8/openGym/releases/tag/v{OPENGYM}) on your own computer. Unofficial: not part of openGym and not made by its authors.
+openGym Server {VERSION} runs [openGym {OPENGYM}](https://github.com/DuarteSantos8/openGym/releases/tag/v{OPENGYM}) and [openNutrition {NUTRITION}](https://github.com/DuarteSantos8/openNutrition/releases/tag/v{NUTRITION}) on your own computer. Unofficial: not part of openGym or openNutrition and not made by their authors.
 
 ## What's new
 
