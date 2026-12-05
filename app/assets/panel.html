@@ -124,6 +124,16 @@ button:focus-visible { outline: none; }
 .quiet:hover { color: var(--fg); }
 .main:active, .second:active, .small:active { transform: scale(.97); transition-duration: 80ms; }
 .confirm { display: none; flex-direction: column; gap: 8px; }
+/* What's new after an update: a quiet card until its close button says it was read. */
+.news { position: relative; padding: 10px 12px; border-radius: 10px; background: var(--btn); font-size: 12px; }
+.news[hidden] { display: none; }
+.news h2 { margin: 0 26px 4px 0; font-size: 13px; font-weight: 700; }
+.news h3 { margin: 6px 0 2px; font-size: 11px; font-weight: 600; color: var(--fg2); }
+.news ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
+.news li { text-wrap: pretty; }
+.news li b { font-weight: 600; }
+.news .close { position: absolute; top: 6px; right: 6px; width: 24px; height: 24px; border-radius: 6px; background: transparent; color: var(--fg2); }
+.news .close:hover { background: var(--btn-hover); color: var(--fg); }
 .confirm p { margin: 0; font-size: 12px; color: var(--fg2); text-align: center; }
 html.confirming .confirm { display: flex; animation: swap 160ms ease-out; }
 html.confirming .choose { display: none; }
@@ -170,6 +180,13 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
       <div class="sub" id="sub"></div>
     </div>
   </div>
+  <section class="news" id="news" hidden aria-labelledby="news-h">
+    <h2 id="news-h"></h2>
+    <div id="news-body"></div>
+    <button type="button" class="close" data-action="news-seen" aria-label="Close what's new" title="Close">
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+    </button>
+  </section>
   <dl class="facts" id="facts"></dl>
   <div class="actions">
     <div class="choose">
@@ -186,13 +203,14 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
   </div>
   <div class="foot">
     <button type="button" class="quiet" data-action="quit">Quit icon</button>
+    <button type="button" class="quiet" data-action="news">What's new</button>
     <button type="button" class="quiet" data-action="uninstall">Uninstall…</button>
   </div>
   <div class="focus-ring" id="focus-ring" aria-hidden="true"></div>
 </main>
 <script>
 'use strict'
-const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'install', 'quit', 'uninstall', 'settings']
+const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'install', 'quit', 'uninstall', 'settings', 'news', 'news-seen']
 // The actions that ask first: the question and its button.
 const QUESTIONS = {
   restart: [() => 'Restart now? openGym is unreachable for a few seconds.', 'Restart'],
@@ -247,6 +265,8 @@ function updateRow(s) { return s && s.rows.find((r) => r.key === 'update') }
 function press(id, from) {
   if (!HANDLED.includes(id)) return
   if (QUESTIONS[id]) return ask(id, from)
+  // The card goes away: focus moves on instead of vanishing with it.
+  if (id === 'news-seen') $('main').focus({ preventScroll: true })
   send(id)
 }
 
@@ -329,6 +349,8 @@ window.render = function (s, extra) {
   })
   place(facts, rows)
 
+  drawNews(s.news || [])
+
   const main = $('main')
   if (prev && prev.main.label !== s.main.label) replay(main, 'swap')
   fill(main, s.main, 15)
@@ -353,6 +375,30 @@ window.render = function (s, extra) {
   }
   prev = s
   size()
+}
+
+// The What's new card: one release, or several (each under its version), newest first.
+function drawNews(news) {
+  $('news').hidden = !news.length
+  if (!news.length) return
+  text($('news-h'), news.length === 1 ? `What's new in ${news[0].version}` : "What's new")
+  $('news-body').replaceChildren(...news.flatMap((n) => {
+    const ul = document.createElement('ul')
+    ul.append(...n.lines.map((line) => {
+      const li = document.createElement('li')
+      const i = line.indexOf(': ')
+      if (i > 0) {
+        const b = document.createElement('b')
+        b.textContent = line.slice(0, i + 1)
+        li.append(b, ' ' + line.slice(i + 2))
+      } else li.textContent = line
+      return li
+    }))
+    if (news.length === 1) return [ul]
+    const h = document.createElement('h3')
+    h.textContent = n.version
+    return [h, ul]
+  }))
 }
 
 // Leaving: fade, then the tray closes the window.
@@ -410,12 +456,13 @@ if (location.hash === '#demo') {
     { key: 'backup', label: 'Last backup', value: backup, action: null },
     phone,
     ...(extra || []),
-    { key: 'version', label: 'Version', value: '1.4.5 · unofficial', action: null },
+    { key: 'version', label: 'Version', value: '2.0.1 · openGym 1.4.6 · unofficial', action: null },
   ]
   const on = { key: 'phone', label: 'Phone', value: 'your-mac.ts.net', action: null }
   const b = (id, label) => ({ id, label })
+  const news = [{ version: '2.0.1', lines: ['New: after an update, a short "What\'s new" note like this one.', 'Better: the release page and this note now say the same thing.'] }]
   const states = [
-    { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('3 minutes ago', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },
+    { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('3 minutes ago', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')], news },
     { kind: 'warn', title: 'Partly running', sub: 'The web page stopped answering at 12:31', rows: rows('3 minutes ago', 'Today', { key: 'phone', label: 'Phone', value: 'Off', action: b('phone', 'Turn on…') }, [{ key: 'update', label: 'Update', value: '1.4.7', action: b('install', 'Install…') }]), main: b('restart', 'Restart the server…'), second: [b('open', 'Open openGym'), b('log', 'Show log')] },
     { kind: 'down', title: 'Offline', sub: 'Stopped at 12:40 · it retries by itself', rows: rows('2 hours ago', '2026-11-28', { key: 'phone', label: 'Phone', value: 'Unreachable while offline', action: null }), main: b('start', 'Start server'), second: [b('log', 'Show log'), b('open', 'Open openGym')] },
     { kind: 'ok', title: 'Online', sub: 'Everything is running', rows: rows('just now', 'Today', on), main: b('open', 'Open openGym'), second: [b('log', 'Show log'), b('restart', 'Restart…')] },

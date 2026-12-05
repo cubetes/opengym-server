@@ -6,7 +6,7 @@ use opengym_server::paths::Paths;
 use opengym_server::status::{self, State, Status};
 use opengym_server::steps::{Flow, FlowState, StepState};
 use opengym_server::tailscale::{self, PhoneStatus};
-use opengym_server::{autostart, cmd, flows, media, page, panel, settings, update};
+use opengym_server::{autostart, cmd, flows, media, news, page, panel, settings, update};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -457,10 +457,12 @@ fn save_settings(q: &Paths, changes: &str) -> Result<(), String> {
 }
 
 /// The panel's render call for what the tray last saw.
-fn panel_script(seen: Option<&Seen>, busy: Option<&str>) -> String {
+/// `news_asked`: the user pressed What's new, so the card shows this version's news even when seen.
+fn panel_script(seen: Option<&Seen>, busy: Option<&str>, root: &Path, news_asked: bool) -> String {
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let phone = seen.map_or(PhoneStatus::NoTailscale, |s| s.phone.clone());
-    let p = panel::panel_state(seen.map(|s| &s.status), &phone, seen.and_then(|s| s.bad_since), &today, unix_now());
+    let news = news::to_show(news::CHANGELOG, news::seen(root).as_deref(), env!("CARGO_PKG_VERSION"), news_asked);
+    let p = panel::panel_state(seen.map(|s| &s.status), &phone, seen.and_then(|s| s.bad_since), &today, unix_now(), news);
     let extra = serde_json::json!({ "busy": busy });
     format!("render({}, {extra})", serde_json::to_string(&p).expect("panel state is JSON"))
 }
@@ -647,6 +649,7 @@ fn main() {
     // When the panel last closed: the click on the icon that took its focus away must not reopen it.
     let mut closed_at: Option<Instant> = None;
     let mut busy: Option<&'static str> = None;
+    let mut news_asked = false;
     let mut panel_failed = false;
     // CI photographs the panel (build.yml): it opens at start and stays open without focus.
     let ci_panel = std::env::var_os("OPENGYM_TRAY_OPEN_PANEL").is_some();
@@ -725,7 +728,7 @@ fn main() {
                 }
                 last = Some(seen);
                 if let Some(w) = &panel_win {
-                    let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy));
+                    let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                 }
             }
             // After a panel failure the icon's left click opens the menu (fail_panel), so no panel then.
@@ -740,12 +743,24 @@ fn main() {
             Event::UserEvent(Ev::Panel(m)) => match m.as_str() {
                 "ready" => {
                     if let Some(w) = &panel_win {
-                        let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy));
+                        let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                     }
                 }
                 "close" => {
+                    news_asked = false;
                     if panel_win.take().is_some() {
                         closed_at = Some(Instant::now());
+                    }
+                }
+                // The footer's What's new, and the card's close button (seen for good).
+                "news" | "news-seen" => {
+                    news_asked = m == "news";
+                    let marked = if m == "news-seen" { news::mark_seen(&p.root, env!("CARGO_PKG_VERSION")) } else { Ok(()) };
+                    if let Err(e) = marked {
+                        eprintln!("Couldn't note that What's new was read: {e}");
+                    }
+                    if let Some(w) = &panel_win {
+                        let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                     }
                 }
                 s if s.starts_with("size:") => {
@@ -868,7 +883,7 @@ fn main() {
                 let start = a == "start";
                 busy = Some(if start { "Starting…" } else { "Restarting…" });
                 if let Some(w) = &panel_win {
-                    let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy));
+                    let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                 }
                 let (q, poke, proxy) = (q.clone(), poke.clone(), proxy.clone());
                 std::thread::spawn(move || {

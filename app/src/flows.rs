@@ -377,6 +377,8 @@ pub fn setup(p: &Paths, mode: Mode) -> Flow {
     let q = installed(p);
     Flow::new("Set-up", setup_steps(p, mode, Box::new(tailscale::current_cli)), &p.root).with_next(move || {
         mark_installed(&q);
+        // A first install has nothing new to tell; the card is for updates.
+        let _ = crate::news::mark_seen(&q.root, env!("CARGO_PKG_VERSION"));
         let o = env_value(&env(&q), "ORIGIN").unwrap_or_default();
         match mode {
             Mode::Headless => format!("Open {o} on your phone or computer."),
