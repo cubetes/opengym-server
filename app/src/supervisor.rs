@@ -219,6 +219,15 @@ impl Db {
     }
 }
 
+/// After the server stops: a database it couldn't stop itself (Windows stops it outright) is stopped
+/// cleanly, so nothing keeps running and the next start is clean.
+pub fn stop_database(p: &Paths) {
+    let data = p.nutrition().join("pg");
+    if data.join("postmaster.pid").exists() {
+        let _ = pg_ctl(&p.postgres("pg_ctl"), &data, &["stop", "-m", "fast", "-w", "-t", "30"]).status();
+    }
+}
+
 /// PostgreSQL and openNutrition, once set-up has written `nutrition.env`.
 fn nutrition_parts(p: &Paths, now: Instant) -> Option<(Db, Kid)> {
     let (app, pg) = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| crate::settings::nutrition_ports(&t))?;

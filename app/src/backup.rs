@@ -76,6 +76,11 @@ pub fn daily_backup(p: &Paths, today: NaiveDate) -> Result<(), String> {
 pub fn daily_backup_with(p: &Paths, today: NaiveDate, dump: Dump) -> Result<(), String> {
     let day = today.format("%Y-%m-%d").to_string();
     let dest = p.backups.join(&day);
+    // openNutrition set up after today's copy: its dump joins that day.
+    if dest.exists() && has_nutrition(p) && !dest.join("nutrition.dump").exists() {
+        let part = dest.join("nutrition.dump.partial");
+        return dump(&part).and_then(|()| fs::rename(&part, dest.join("nutrition.dump")).map_err(|e| e.to_string())).map_err(|e| format!("The backup failed: {e}"));
+    }
     if dest.exists() || !p.data().is_dir() {
         return Ok(()); // done today, or nothing to copy before the first start
     }
@@ -227,6 +232,10 @@ mod tests {
         // Tried again at the next check.
         let works = |to: &Path| fs::write(to, "dump").map_err(|e| e.to_string());
         daily_backup_with(&p, day("2026-12-02"), &works).unwrap();
+        // Set up after the day's copy (the first day): the dump joins that day.
+        assert!(!p.backups.join("2026-12-01").join("nutrition.dump").exists());
+        daily_backup_with(&p, day("2026-12-01"), &works).unwrap();
+        assert_eq!(fs::read_to_string(p.backups.join("2026-12-01").join("nutrition.dump")).unwrap(), "dump");
         assert_eq!(fs::read_to_string(p.backups.join("2026-12-02").join("nutrition.dump")).unwrap(), "dump");
         assert_eq!(last_backup(&p).as_deref(), Some("2026-12-02"));
         fs::remove_dir_all(&p.root).unwrap();

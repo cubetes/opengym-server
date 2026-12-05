@@ -138,6 +138,33 @@ jobs:
           node test/server-check.mjs "$WEB" "$API" "$RES" "$OPENGYM_SERVER_HOME"
           # localhost, not 127.0.0.1: passkeys are tied to RP_ID=localhost.
           node test/e2e.mjs "http://localhost:$WEB" "${{ needs.prepare.outputs.tag }}"
+      - name: openNutrition (an account, a logged food, backup, restore, a hard stop)
+        run: |
+          H=$OPENGYM_SERVER_HOME
+          N="http://127.0.0.1:$(sed -n 's/^PORT=//p' "$H/nutrition.env" | tr -d '\r')"
+          ST="$RUNNER_TEMP/nutrition-e2e.json"
+          node test/nutrition-e2e.mjs log "$N" "$ST" first
+          "$EXE" backup
+          DAY=$(ls "$H/backups" | grep -E '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' | sort | tail -1)
+          [ -s "$H/backups/$DAY/nutrition.dump" ] || { echo "::error::the day's backup has no nutrition.dump"; ls -la "$H/backups/$DAY"; exit 1; }
+          # Back from the backup: what came after it is gone, what was before is there.
+          node test/nutrition-e2e.mjs log "$N" "$ST" second
+          "$EXE" restore-nutrition "$H/backups/$DAY/nutrition.dump"
+          node test/nutrition-e2e.mjs has "$N" "$ST" first
+          node test/nutrition-e2e.mjs has "$N" "$ST" second missing
+          # A power cut: everything stops at once. The database recovers and keeps what was logged.
+          node test/nutrition-e2e.mjs log "$N" "$ST" third
+          PID=$(tr -d '\r' < "$H/run.pid") PGPID=$(head -1 "$H/nutrition/pg/postmaster.pid" | tr -d '\r')
+          if [ "$RUNNER_OS" = Windows ]; then
+            taskkill //F //T //PID "$PID"; taskkill //F //T //PID "$PGPID"
+          else
+            kill -9 -- "-$(ps -o pgid= -p "$PID" | tr -d ' ')"; kill -9 "$PGPID"
+          fi
+          sleep 3
+          "$EXE" start
+          node test/nutrition-e2e.mjs has "$N" "$ST" third
+          "$EXE" status
+          [ "$RUNNER_OS" = Windows ] || ps -axo rss=,command= | grep -E "postgres|nutrition\.env" | grep -v grep | awk '{s += $1} END {printf "openNutrition and PostgreSQL use %d MB of memory\n", s / 1024}'
       # The real panel with the server up, photographed on each system. A runner without a
       # usable desktop only loses the picture, never the build.
       - name: Photograph the panel
@@ -229,6 +256,7 @@ jobs:
           [ "$(tr -d '\r' < "$H/.installed-build")" = "$NEW" ] || fail ".installed-build isn't $NEW"
           API=$(sed -n 's/^PORT=//p' "$H/.env" | tr -d '\r')
           curl -fsS "http://127.0.0.1:$API/api/health" > /dev/null || fail "the server doesn't answer after the update"
+          node test/nutrition-e2e.mjs has "http://127.0.0.1:$(sed -n 's/^PORT=//p' "$H/nutrition.env" | tr -d '\r')" "$RUNNER_TEMP/nutrition-e2e.json" third || fail "the logged food is gone after the update"
           [ "$ICONS" = 1 ] || fail "$ICONS icons are running, not 1"
           grep -q "The old icon didn't quit, so it was stopped." "$RUNNER_TEMP/update.out" || fail "the hung old icon wasn't stopped by the update"
           # The old icon was started outside the app, so its line is there only if it logs by itself.
