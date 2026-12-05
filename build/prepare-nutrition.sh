@@ -80,6 +80,8 @@ S="$SRC/.next/standalone"
 cp -R "$SRC/.next/static" "$S/.next/static" && cp -R "$SRC/public" "$S/public" && cp -R "$SRC/drizzle" "$S/drizzle"
 cp -R "$S" "$OUT/nutrition/server"
 cp "$SRC/LICENSE" "$OUT/nutrition/"
+# The lockfile pins the per-system image packages (sharp) that package.sh puts in.
+cp "$SRC/package-lock.json" "$OUT/nutrition/"
 [ ! -f "$SRC/NOTICE.md" ] || cp "$SRC/NOTICE.md" "$OUT/nutrition/"
 printf 'openNutrition %s, unmodified, built from %s\ntag %s, commit %s\nSource: %s/tree/%s\nFood catalogue: its seed plus USDA FoodData Central SR Legacy and FNDDS (public domain), %s foods.\n' \
     "$VERSION" "$UPSTREAM" "$TAG" "$SHA" "$UPSTREAM" "$TAG" "$FOODS" > "$OUT/nutrition/SOURCE.txt"

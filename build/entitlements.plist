@@ -1,9 +1,11 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
-<!-- For the bundled node only: V8 compiles JavaScript at run time, which the hardened runtime blocks otherwise. -->
+<!-- For the bundled node only: V8 compiles JavaScript at run time, which the hardened runtime blocks otherwise;
+     openNutrition's image library (sharp) is signed ad hoc, so node may load libraries without its Team ID. -->
 <dict>
     <key>com.apple.security.cs.allow-jit</key><true/>
     <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
+    <key>com.apple.security.cs.disable-library-validation</key><true/>
 </dict>
 </plist>
