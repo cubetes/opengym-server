@@ -229,6 +229,27 @@ jobs:
           # Each icon leaves the app's folder (Windows couldn't replace it): the old one was started in it.
           grep 'icon started in' "$H/logs/tray.log" | grep -Eiq '[/\\]app[/\\]?\.$' && fail "an icon kept the app's folder as its current folder"
           show
+          if [ "$RUNNER_OS" = Windows ]; then
+            # The command line's way on Windows: the update closes the running icon (it holds the app's
+            # folder), replaces the app, then starts the icon again.
+            NEW2="${OLD%-*}-100000"
+            ICON1=$(tasklist //FI "IMAGENAME eq opengym-server-tray.exe" //NH //FO CSV | head -1 | cut -d, -f2 | tr -d '"')
+            S="$T/staging2/update"
+            mkdir -p "$S/$NEW2"
+            cp -R "$SRC" "$S/$NEW2/"
+            echo "$NEW2" > "$S/$NEW2/$(basename "$SRC")/$IN/build.txt"
+            echo "$NEW2" > "$S/ready"
+            rm -rf "$H/update"
+            mv "$S" "$H/update"
+            CODE=0; "$H/update/$NEW2/$(basename "$SRC")/$BIN" update --after 999999 < /dev/null > "$RUNNER_TEMP/update2.out" 2>&1 || CODE=$?
+            cat "$RUNNER_TEMP/update2.out"
+            [ "$CODE" = 0 ] || fail "the command line's update exited $CODE"
+            [ "$(tr -d '\r' < "$H/app/build.txt")" = "$NEW2" ] || fail "the command line's update didn't install $NEW2"
+            sleep 5
+            ICON2=$(tasklist //FI "IMAGENAME eq opengym-server-tray.exe" //NH //FO CSV | head -1 | cut -d, -f2 | tr -d '"')
+            ICONS=$(tasklist //FI "IMAGENAME eq opengym-server-tray.exe" //NH | grep -c opengym-server-tray || true)
+            [ "$ICONS" = 1 ] && [ -n "$ICON2" ] && [ "$ICON2" != "$ICON1" ] || fail "the icon wasn't started again after the command line's update ($ICONS running, was $ICON1, now $ICON2)"
+          fi
           if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM opengym-server-tray.exe; else pkill -f opengym-server-tray; fi
       - if: always()
         run: '"$EXE" uninstall --yes'

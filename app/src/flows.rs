@@ -194,8 +194,7 @@ fn app_files_step(title: &str, p: &Paths) -> Step {
         if test_home() {
             return done("Test mode: the app runs where it is");
         }
-        let home_apps = std::env::home_dir().map(|h| h.join("Applications"));
-        if p.resources.starts_with("/Applications") || home_apps.is_some_and(|h| p.resources.starts_with(h)) {
+        if in_applications(&p.resources) {
             StepResult::Done(None)
         } else {
             StepResult::Failed("Move openGym Server to Applications, then open it again.".into())
@@ -408,6 +407,12 @@ pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
     })
 }
 
+/// Mac: under /Applications or ~/Applications, where set-up accepts the app (not a disk image,
+/// Downloads or a translocated copy).
+fn in_applications(path: &Path) -> bool {
+    path.starts_with("/Applications") || std::env::home_dir().is_some_and(|h| path.starts_with(h.join("Applications")))
+}
+
 /// Mac: the copy being run is newer than the one the login items start (a new copy dragged to
 /// another Applications folder by hand): they must start this one, or the old server keeps running.
 pub fn repoint(running: &Path, install: &Path, ours: Option<&str>, theirs: Option<&str>) -> bool {
@@ -423,9 +428,17 @@ pub fn upgrade(p: &Paths) -> Flow {
     if Os::current() == Os::Mac && !update::is_staged(p) && !test_home() {
         let build = |r: &Path| fs::read_to_string(r.join("build.txt")).ok().map(|b| b.trim().to_string());
         if let Some(running) = p.resources.ancestors().nth(2)
+            && in_applications(running)
             && repoint(running, &p.install, build(&p.resources).as_deref(), build(&installed_resources(p)).as_deref())
         {
+            // launchd keeps a loaded job's old program: stop it, so the new login item is read afresh.
+            let (s, old_icon) = (p.clone(), Paths { resources: installed_resources(p), ..p.clone() }.exe("opengym-server-tray"));
+            steps.push(Step::new("Stopping the old server", move |_| result(autostart::stop(&s).map(|()| None))));
             steps.push(autostart_step(p, !autostart::has_tray_entry()));
+            steps.push(Step::new("Closing the old copy's icon", move |_| {
+                cmd::kill_program(&old_icon);
+                done("This copy's icon stays")
+            }));
         }
     }
     steps.extend([restart_step("Restarting the server", &q), wait_step(&q), media_step(&q)]);

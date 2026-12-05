@@ -30,9 +30,11 @@ jobs:
           if [ "$LATEST" != "$OURS" ] && [ "$(printf '%s\n%s\n' "$OURS" "$LATEST" | sort -V | tail -1)" = "$LATEST" ]; then
             V=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' app/Cargo.toml | head -1)
             [ -n "$V" ] || { echo "::error::Couldn't read the version in app/Cargo.toml."; exit 1; }
-            # A version that never came out keeps its number (and its notes); a released one goes up.
+            # A version that never came out keeps its number (and its notes); a released one goes up,
+            # and so does one whose release build is already running (that build has the old openGym).
             TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
-            if grep -q "^v${V//./\\.}-" <<<"$TAGS"; then NEXT=${V%.*}.$((${V##*.} + 1)) FILES=3; else NEXT=$V FILES=1; fi
+            RUNNING=$(gh run list --workflow build.yml --branch main --json status,event --jq '.[] | select(.event == "workflow_dispatch" and .status != "completed")')
+            if grep -q "^v${V//./\\.}-" <<<"$TAGS" || [ -n "$RUNNING" ]; then NEXT=${V%.*}.$((${V##*.} + 1)) FILES=3; else NEXT=$V FILES=1; fi
             echo "openGym $LATEST is out (we build $OURS): releasing openGym Server $NEXT."
             echo "$LATEST" > build/OPENGYM_TAG
             perl -0pi -e "s/^version = \"\Q$V\E\"$/version = \"$NEXT\"/m" app/Cargo.toml

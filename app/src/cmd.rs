@@ -106,6 +106,39 @@ pub fn pid_alive(pid: u32) -> bool {
         .is_some_and(|(_, out)| out.contains(&format!("\",\"{pid}\",")))
 }
 
+/// Stops every running copy of the program at `exe` (but not us); returns how many.
+pub fn kill_program(exe: &Path) -> usize {
+    let me = std::process::id();
+    let pids: Vec<u32> = running_copies(exe).into_iter().filter(|&p| p != me).collect();
+    pids.iter().for_each(|&p| kill(p));
+    pids.len()
+}
+
+/// The processes running the program at `exe`, matched by its real path.
+#[cfg(target_os = "macos")]
+fn running_copies(exe: &Path) -> Vec<u32> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let exe = real(exe);
+    // `comm` is the program's full path here, spaces and all.
+    let Some((_, out)) = capture("ps", &["-axo", "pid=,comm="], Duration::from_secs(10)) else { return Vec::new() };
+    out.lines().filter_map(|l| l.trim_start().split_once(' ')).filter(|(_, comm)| real(Path::new(comm.trim_start())) == exe).filter_map(|(pid, _)| pid.parse().ok()).collect()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn running_copies(exe: &Path) -> Vec<u32> {
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let Ok(procs) = std::fs::read_dir("/proc") else { return Vec::new() };
+    procs.flatten().filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, std::fs::read_link(e.path().join("exe")).ok()?))).filter(|(_, p)| *p == exe).map(|(pid, _)| pid).collect()
+}
+
+#[cfg(windows)]
+fn running_copies(exe: &Path) -> Vec<u32> {
+    // tasklist gives names only; the full path comes from the process list (-eq ignores case).
+    let path = exe.to_string_lossy().replace('\'', "''");
+    let script = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{path}' }} | ForEach-Object {{ $_.ProcessId }}");
+    capture("powershell", &["-NoProfile", "-Command", &script], Duration::from_secs(30)).map(|(_, out)| out.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default()
+}
+
 /// Stops one process at once, leaving anything it started running.
 pub fn kill(pid: u32) {
     #[cfg(unix)]
@@ -150,6 +183,40 @@ pub fn kill_tree(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    #[ignore = "a program for kill_program_stops_only_that_program to stop"]
+    fn sleeps_to_be_stopped() {
+        thread::sleep(Duration::from_secs(30));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_program_stops_only_that_program() {
+        let d = std::env::temp_dir().join(format!("ogs-killprog-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        // Copies of this test program, running only `sleeps_to_be_stopped` (macOS won't run a copy of /bin/sleep).
+        let (mine, other) = (d.join("my sleep"), d.join("my sleep 2"));
+        for f in [&mine, &other] {
+            fs::copy(std::env::current_exe().unwrap(), f).unwrap();
+        }
+        let args = ["--ignored", "--exact", "cmd::tests::sleeps_to_be_stopped"];
+        let a = spawn_detached(&mine, &args, &d.join("a.log")).unwrap();
+        let b = spawn_detached(&other, &args, &d.join("b.log")).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        assert!(pid_alive(a) && pid_alive(b));
+        assert_eq!(kill_program(&mine), 1);
+        let gone = Instant::now();
+        while pid_alive(a) && gone.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!pid_alive(a));
+        assert!(pid_alive(b), "a program whose path only starts the same is left alone");
+        kill(b);
+        assert_eq!(kill_program(&d.join("nothing")), 0);
+        let _ = fs::remove_dir_all(&d);
+    }
     use std::time::Instant;
 
     fn gone_within(pid: u32, d: Duration) -> bool {

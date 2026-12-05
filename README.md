@@ -115,7 +115,10 @@ The icon looks for a new release once a day and downloads it by itself. When it 
 shows **Update** with the new version: click **Install…**, then **Install now**. openGym can't be
 reached for about a minute while it installs, then the new icon comes back. Your data is not touched.
 
-Without a screen, `opengym-server update` does the same in the terminal.
+Without a screen, `opengym-server update` does the same in the terminal. On Windows the program is
+`%LOCALAPPDATA%\Programs\openGym Server\opengym-server.exe`: run it by that full path from another
+folder (Windows can't replace a folder a window is open in). The update continues in a window of its
+own, and closes the icon while it replaces the app, then starts it again.
 
 Every release is signed. The app installs an update only when its signature and checksum match, and
 only when it is newer than the one you have.

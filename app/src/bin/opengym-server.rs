@@ -173,9 +173,22 @@ fn update_flags(f: &[&str]) -> Option<(bool, Option<u32>)> {
 fn update(p: &Paths, flags: &[&str]) -> i32 {
     let Some((icon, after)) = update_flags(flags) else { return usage() };
     if cfg!(windows) && !update::is_staged(p) && inside(std::env::current_dir().ok(), &p.install) {
-        eprintln!("Run this from another folder (for example: cd %USERPROFILE%). Windows can't replace the app's folder while a window is open in it.");
+        let exe = p.install.join("opengym-server.exe");
+        eprintln!(
+            "Windows can't replace the app's folder while a window is open in it. Leave it first, then run the app by its full path:\n  cd \\\n  \"{0}\" update      (PowerShell: & \"{0}\" update)",
+            exe.display()
+        );
         return 1;
     }
+    // Started in a window of its own by `opengym-server update` on Windows: keep the result on screen.
+    let own_window = cfg!(windows) && after.is_some() && !icon;
+    let finish = |code: i32| {
+        if own_window {
+            println!("{}", if code == 0 { "Done. Press Enter to close this window." } else { "Press Enter to close this window." });
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+        code
+    };
     if let Some(pid) = after {
         // The icon quits once it has started us; Windows can't move its folder while it runs.
         // One that hangs is stopped, or it would stay beside the new icon.
@@ -195,7 +208,7 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
                 if icon {
                     flows::start_icon(p);
                 }
-                return 1;
+                return finish(1);
             }
         }
     } else {
@@ -204,6 +217,10 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     if flags.is_empty() && !update::is_staged(p) && p.resources == flows::installed_resources(p) && let Some(code) = newest_release(p) {
         return code;
     }
+    // Windows: a running icon holds the app's folder, which can't be replaced then. Started from the
+    // command line, the update stops it and starts it again afterwards.
+    let installed_icon = Paths { resources: flows::installed_resources(p), ..p.clone() }.exe("opengym-server-tray");
+    let icon = icon || (cfg!(windows) && update::is_staged(p) && cmd::kill_program(&installed_icon) > 0);
     let code = run_in_terminal(&flows::upgrade(p), false);
     if code != 0 {
         // Never leave the server stopped.
@@ -211,12 +228,8 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     }
     if icon {
         flows::start_icon(p);
-    } else if cfg!(windows) && after.is_some() {
-        // Started in a window of its own by `opengym-server update`: keep the result on screen.
-        println!("{}", if code == 0 { "Done. Press Enter to close this window." } else { "Press Enter to close this window." });
-        let _ = std::io::stdin().read_line(&mut String::new());
     }
-    code
+    finish(code)
 }
 
 /// `dir` is `folder` or inside it, comparing the real paths (Windows paths differ in case and form).
@@ -254,24 +267,35 @@ fn newest_release(p: &Paths) -> Option<i32> {
         eprintln!("The downloaded update is gone. Run this again.");
         return Some(1);
     };
+    if cfg!(windows) {
+        return Some(update_in_own_window(p, &s));
+    }
     let mut c = std::process::Command::new(s.exe("opengym-server"));
     // Never in the app's folder: Windows can't replace a folder a program has as its current one.
     c.arg("update").current_dir(&p.root);
-    if cfg!(windows) {
-        // Windows can't move a folder whose program runs, so we quit and the update waits for us. It
-        // runs in a window of its own: closing this one can't stop it halfway.
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0000_0010); // CREATE_NEW_CONSOLE
-        let me = std::process::id().to_string();
-        return Some(c.args(["--after", &me]).spawn().map_or_else(
-            |e| fail(&format!("Couldn't start the update: {e}")),
-            |_| {
-                println!("The update continues in a new window. Check there that it finishes.");
-                0
-            },
-        ));
-    }
     Some(c.status().map_or_else(|e| fail(&format!("Couldn't start the update: {e}")), |st| st.code().unwrap_or(1)))
+}
+
+/// Windows can't move a folder whose program runs, so we quit and the downloaded copy's update
+/// waits for us. It runs in a window of its own (closing this one can't stop it halfway): `start`
+/// gives it its own console, which a child sharing our handles wouldn't get.
+#[cfg(windows)]
+fn update_in_own_window(p: &Paths, staged: &Paths) -> i32 {
+    use std::os::windows::process::CommandExt;
+    let line = format!("/C start \"openGym Server update\" \"{}\" update --after {}", staged.exe("opengym-server").display(), std::process::id());
+    match std::process::Command::new("cmd").raw_arg(line).current_dir(&p.root).status() {
+        Ok(st) if st.success() => {
+            println!("The update continues in a new window. Check there that it finishes.");
+            0
+        }
+        Ok(_) => fail("Couldn't start the update."),
+        Err(e) => fail(&format!("Couldn't start the update: {e}")),
+    }
+}
+
+#[cfg(not(windows))]
+fn update_in_own_window(_p: &Paths, _staged: &Paths) -> i32 {
+    unreachable!("Windows only")
 }
 
 fn fail(e: &str) -> i32 {

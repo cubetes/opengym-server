@@ -362,7 +362,7 @@ fn web_view(window: &Window, html: &str, transparent: bool, init: Option<String>
     // folder, its helpers could still hold them while an update replaces that folder. (On Windows
     // the context only names the folder, so it needn't outlive the view.)
     #[cfg(windows)]
-    let mut context = wry::WebContext::new(Some(Paths::current().root.join("webview")));
+    let mut context = wry::WebContext::new(Paths::current().logs.parent().map(|d| d.join("webview"))); // Local, not Roaming
     #[cfg(windows)]
     let builder = wry::WebViewBuilder::new_with_web_context(&mut context);
     #[cfg(not(windows))]
@@ -483,11 +483,13 @@ fn download_update(p: &Paths, downloading: &Arc<AtomicBool>) {
 }
 
 /// Every 30 s (or when poked): status, alerts, hand-over, phone, updates; sent to the event loop.
-fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>) {
+fn watch(mut p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>) {
     let ours = read_trim(&p.resources.join("build.txt"));
     let (mut bad_since, mut alerted, mut new_since, mut handover_failed) = (None, false, None, false);
     let (downloading, mut tried_at) = (Arc::new(AtomicBool::new(false)), None);
     loop {
+        // Where the app lives can change while we run (a Mac copy re-points its login items).
+        p.install = Paths::current().install;
         let now = unix_now();
         let (since, go) = handover(ours.as_deref(), read_trim(&flows::installed_resources(&p).join("build.txt")).as_deref(), new_since, now);
         new_since = since;
