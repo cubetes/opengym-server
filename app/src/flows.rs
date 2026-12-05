@@ -4,7 +4,7 @@ use crate::autostart;
 use crate::cmd;
 use crate::media;
 use crate::paths::{Os, Paths};
-use crate::settings::{choose_ports, env_port, env_value, https_origin, with_origin};
+use crate::settings::{choose_nutrition_ports, choose_ports, env_port, env_value, https_origin, is_port_free, new_password, nutrition_env, nutrition_ports, with_origin};
 use crate::status::{agent, answers, local_agent};
 use crate::steps::{Flow, Step, StepResult};
 use crate::tailscale::{self, PhoneStatus, our_serve_port, serve_port};
@@ -409,6 +409,139 @@ pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
     })
 }
 
+/// openNutrition's settings, written once: its ports, a new database password, openGym's address.
+fn ensure_nutrition_env(p: &Paths) -> Result<String, String> {
+    if let Ok(t) = fs::read_to_string(p.nutrition_env()) {
+        return Ok(t);
+    }
+    let e = env(p);
+    let (api, web) = (env_port(&e, "PORT", 3000), env_port(&e, "WEB_PORT", 8080));
+    let (pg, app) = choose_nutrition_ports(&is_port_free, &[api, web]);
+    let origin = env_value(&e, "ORIGIN").filter(|o| o.starts_with("https://")).unwrap_or_default();
+    let uploads = p.nutrition().join("uploads");
+    let text = nutrition_env(app, pg, &new_password(), &format!("http://127.0.0.1:{app}"), &format!("http://127.0.0.1:{web}"), &origin, &uploads, env!("CARGO_PKG_VERSION"));
+    let fail = |e: io::Error| format!("Couldn't write openNutrition's settings in {}: {e}", p.root.display());
+    fs::create_dir_all(&uploads).map_err(fail)?;
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    io::Write::write_all(&mut o.open(p.nutrition_env()).map_err(fail)?, text.as_bytes()).map_err(fail)?;
+    Ok(text)
+}
+
+/// The database password, from nutrition.env's DATABASE_URL.
+fn nutrition_password(text: &str) -> String {
+    env_value(text, "DATABASE_URL").and_then(|u| Some(u.split_once("opennutrition:")?.1.split_once('@')?.0.to_string())).unwrap_or_default()
+}
+
+/// Runs a shipped PostgreSQL tool against this computer's database; stderr is the error.
+fn pg_tool(p: &Paths, text: &str, tool: &str, args: &[&str]) -> Result<String, String> {
+    let (_, port) = nutrition_ports(text).ok_or("openNutrition's settings have no database address.")?;
+    let out = std::process::Command::new(p.postgres(tool))
+        .args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "opennutrition"])
+        .args(args)
+        .env("PGPASSWORD", nutrition_password(text))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("Couldn't run {tool}: {e}"))?;
+    if out.status.success() { Ok(String::from_utf8_lossy(&out.stdout).into_owned()) } else { Err(format!("{tool}: {}", String::from_utf8_lossy(&out.stderr).trim())) }
+}
+
+/// A new PostgreSQL data folder, owned by openNutrition's database user.
+fn init_database(p: &Paths, text: &str) -> Result<(), String> {
+    let data = p.nutrition().join("pg");
+    if data.join("PG_VERSION").exists() {
+        return Ok(());
+    }
+    // initdb wants an empty folder: a failed earlier try leaves one behind.
+    let _ = fs::remove_dir_all(&data);
+    let pw = p.nutrition().join(".pwfile");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    io::Write::write_all(&mut o.open(&pw).map_err(|e| e.to_string())?, format!("{}\n", nutrition_password(text)).as_bytes()).map_err(|e| e.to_string())?;
+    let out = std::process::Command::new(p.postgres("initdb"))
+        .arg("-D")
+        .arg(&data)
+        .arg(format!("--pwfile={}", pw.display()))
+        .args(["-U", "opennutrition", "-A", "scram-sha-256", "-E", "UTF8", "--locale=C"])
+        .stdin(std::process::Stdio::null())
+        .output();
+    let _ = fs::remove_file(&pw);
+    match out {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("Couldn't create the food database: {}", String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("Couldn't run initdb: {e}")),
+    }
+}
+
+/// Runs a PostgreSQL tool (name, arguments) and returns its output.
+type PgTool<'a> = &'a dyn Fn(&str, &[&str]) -> Result<String, String>;
+
+/// The food catalogue, into a fresh database. The marker is written last, so a failed load is redone.
+fn load_catalogue(p: &Paths, pg: PgTool) -> Result<(), String> {
+    let marker = p.nutrition().join("catalogue-loaded");
+    if marker.exists() {
+        return Ok(());
+    }
+    let version = fs::read_to_string(p.resources.join("NUTRITION_VERSION")).map_err(|_| "This copy of the app has no openNutrition.".to_string())?;
+    let catalogue = p.catalogue().to_string_lossy().into_owned();
+    // openNutrition never ran on it (it waits for the marker), so nothing is lost.
+    pg("psql", &["-d", "postgres", "-qAt", "-c", "drop database if exists opennutrition"])?;
+    pg("psql", &["-d", "postgres", "-qAt", "-c", "create database opennutrition"])?;
+    pg("pg_restore", &["--no-owner", "-d", "opennutrition", &catalogue])?;
+    fs::write(p.nutrition().join("version"), version.trim()).map_err(|e| e.to_string())?;
+    fs::write(&marker, "").map_err(|e| e.to_string())
+}
+
+fn food_database_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Setting up the food database", move |_| {
+        let text = match ensure_nutrition_env(&p).and_then(|t| init_database(&p, &t).map(|()| t)) {
+            Ok(t) => t,
+            Err(e) => return StepResult::Failed(e),
+        };
+        // The supervisor starts PostgreSQL once its folder exists.
+        let port = nutrition_ports(&text).map_or(0, |(_, pg)| pg);
+        let t = Instant::now();
+        while !crate::supervisor::port_answers(port) {
+            if t.elapsed() > Duration::from_secs(120) {
+                return StepResult::Failed(format!("The food database didn't start. The log in {} may say why.", p.logs.join("postgres.log").display()));
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        match load_catalogue(&p, &|tool, args| pg_tool(&p, &text, tool, args)) {
+            Ok(()) => done("13,000+ foods ready"),
+            Err(e) => StepResult::Failed(format!("Couldn't load the food catalogue: {e}")),
+        }
+    })
+}
+
+fn nutrition_wait_step(p: &Paths) -> Step {
+    let p = p.clone();
+    Step::new("Starting openNutrition", move |_| {
+        let port = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| nutrition_ports(&t)).map_or(0, |(app, _)| app);
+        // The first start applies its database changes.
+        if wait_up(&format!("http://127.0.0.1:{port}/api/v1/health"), 180, true) {
+            StepResult::Done(None)
+        } else {
+            StepResult::Failed(format!("openNutrition didn't answer. The log in {} may say why.", p.logs.join("nutrition.log").display()))
+        }
+    })
+}
+
+pub fn nutrition_steps(p: &Paths) -> Vec<Step> {
+    vec![food_database_step(p), nutrition_wait_step(p)]
+}
+
+/// After set-up or an update that brings openNutrition: its own flow, so openGym never waits on it.
+pub fn nutrition(p: &Paths) -> Flow {
+    let q = installed(p);
+    Flow::new("openNutrition", nutrition_steps(&q), &p.root).with_next(|| "openNutrition is running. Open it from the panel.".into())
+}
+
 /// Mac: under /Applications or ~/Applications, where set-up accepts the app (not a disk image,
 /// Downloads or a translocated copy).
 fn in_applications(path: &Path) -> bool {
@@ -796,6 +929,49 @@ mod tests {
 
     fn no_tailscale() -> Find {
         Box::new(|| None)
+    }
+
+    #[test]
+    fn nutrition_flow_titles() {
+        let p = temp("nutrition-titles");
+        assert_eq!(titles(&nutrition_steps(&p)), ["Setting up the food database", "Starting openNutrition"]);
+    }
+
+    #[test]
+    fn nutrition_env_written_once() {
+        let p = temp("nutrition-env");
+        fs::write(p.env_file(), crate::settings::default_env(3000, 8080)).unwrap();
+        let first = ensure_nutrition_env(&p).unwrap();
+        assert_eq!(ensure_nutrition_env(&p).unwrap(), first, "the password stays");
+        assert!(!nutrition_password(&first).is_empty());
+        assert!(p.nutrition().join("uploads").is_dir());
+        #[cfg(unix)]
+        assert_eq!(std::os::unix::fs::PermissionsExt::mode(&fs::metadata(p.nutrition_env()).unwrap().permissions()) & 0o777, 0o600);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
+    fn catalogue_marker_only_after_restore() {
+        let p = temp("catalogue");
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.resources.join("NUTRITION_VERSION"), "0.3.0\n").unwrap();
+        let fails = |tool: &str, _: &[&str]| if tool == "pg_restore" { Err("pg_restore: broken".to_string()) } else { Ok(String::new()) };
+        assert_eq!(load_catalogue(&p, &fails), Err("pg_restore: broken".into()));
+        assert!(!p.nutrition().join("catalogue-loaded").exists());
+        let calls = Mutex::new(vec![]);
+        let works = |tool: &str, args: &[&str]| {
+            calls.lock().unwrap().push(format!("{tool} {}", args.join(" ")));
+            Ok(String::new())
+        };
+        load_catalogue(&p, &works).unwrap();
+        assert!(p.nutrition().join("catalogue-loaded").exists());
+        assert_eq!(fs::read_to_string(p.nutrition().join("version")).unwrap(), "0.3.0");
+        let c = calls.lock().unwrap();
+        assert!(c[2].starts_with("pg_restore --no-owner -d opennutrition "), "{c:?}");
+        drop(c);
+        load_catalogue(&p, &|_, _| Err("not again".into())).unwrap();
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     /// Swaps the bodies that would touch this computer (start entries, the server, the network) for "done".

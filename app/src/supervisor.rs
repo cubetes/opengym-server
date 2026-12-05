@@ -92,7 +92,7 @@ fn new_kid(name: &'static str, log: PathBuf, program: PathBuf, cwd: PathBuf, arg
     Kid { name, log, program, cwd, args, env, port, after_port: None, gate: None, proc: None, since: now, delay: Duration::ZERO, due: now }
 }
 
-fn answers(port: u16) -> bool {
+pub(crate) fn port_answers(port: u16) -> bool {
     std::net::TcpStream::connect_timeout(&std::net::SocketAddr::from(([127, 0, 0, 1], port)), Duration::from_millis(300)).is_ok()
 }
 
@@ -119,7 +119,7 @@ fn clear_stale_pid(data: &Path, ctl: &Path, port: u16) {
         return;
     }
     let _ = pg_ctl(ctl, data, &["stop", "-m", "fast", "-w", "-t", "20"]).status();
-    if pid.exists() && !answers(port) {
+    if pid.exists() && !port_answers(port) {
         let _ = fs::remove_file(&pid);
     }
 }
@@ -149,7 +149,7 @@ impl Db {
         if let Some(c) = &mut self.starting {
             match c.try_wait() {
                 Ok(None) => {}
-                Ok(Some(s)) if s.success() && answers(self.port) => {
+                Ok(Some(s)) if s.success() && port_answers(self.port) => {
                     self.starting = None;
                     self.up = true;
                     self.checked = Instant::now();
@@ -160,7 +160,7 @@ impl Db {
         } else if self.up {
             if self.checked.elapsed() >= Duration::from_secs(5) {
                 self.checked = Instant::now();
-                if !answers(self.port) {
+                if !port_answers(self.port) {
                     self.up = false;
                     self.failed("stopped answering");
                 }
@@ -173,7 +173,7 @@ impl Db {
     fn start(&mut self, root: &Path) {
         self.since = Instant::now();
         // Still running from before (this supervisor was restarted): keep it.
-        if pg_ctl(&self.ctl, &self.data, &["status"]).status().is_ok_and(|s| s.success()) && answers(self.port) {
+        if pg_ctl(&self.ctl, &self.data, &["status"]).status().is_ok_and(|s| s.success()) && port_answers(self.port) {
             self.up = true;
             self.checked = Instant::now();
             return;
@@ -361,7 +361,7 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
             match k.proc.as_mut().map(|c| c.try_wait()) {
                 Some(Ok(Some(status))) => k.stopped(&format!("stopped ({status})")),
                 Some(_) => {}
-                None if Instant::now() >= k.due && k.may_start(&answers) => k.start(&p.root),
+                None if Instant::now() >= k.due && k.may_start(&port_answers) => k.start(&p.root),
                 None => {}
             }
         }
@@ -529,13 +529,13 @@ mod tests {
             db.tick(&p.root);
             sleep(Duration::from_millis(200));
         }
-        assert!(answers(db.port));
+        assert!(port_answers(db.port));
         // A restarted supervisor keeps the running database.
         let mut again = Db { up: false, starting: None, ..db };
         again.start(&p.root);
         assert!(again.up && again.starting.is_none());
         again.stop();
-        assert!(!data.join("postmaster.pid").exists() && !answers(again.port));
+        assert!(!data.join("postmaster.pid").exists() && !port_answers(again.port));
         fs::remove_dir_all(&p.root).unwrap();
     }
 
