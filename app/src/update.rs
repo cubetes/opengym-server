@@ -116,7 +116,18 @@ pub(crate) fn sha256_file(f: &Path) -> io::Result<Vec<u8>> {
 
 /// Downloads a release into `<root>/update/`, checks it (signature, then checksum), unpacks it into
 /// `update/<build>/` and writes `update/ready` last. Any failure leaves no `update/` at all.
+pub const BUSY: &str = "The update is already downloading. Try again in a few minutes.";
+
+/// Held while an update downloads (from the icon or the command line), so the other neither
+/// downloads it too nor clears the half-made copy. The system lets go if the process dies.
+pub fn download_lock(root: &Path) -> Result<fs::File, String> {
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(root.join("update.lock")).map_err(|e| format!("Couldn't save the update: {e}"))?;
+    f.try_lock().map_err(|_| BUSY.to_string())?;
+    Ok(f)
+}
+
 pub fn stage(p: &Paths, r: &Release, key: &[u8]) -> Result<(), String> {
+    let _lock = download_lock(&p.root)?;
     let dir = p.root.join("update");
     let _ = fs::remove_dir_all(&dir);
     let result = stage_into(&dir, r, key);
@@ -167,12 +178,23 @@ fn unpack(pkg: &Path, into: &Path) -> Result<(), String> {
     } else if name.ends_with(".dmg") {
         let mnt = into.join(".mnt");
         let mnt_s = mnt.to_string_lossy();
-        if !run(Path::new("hdiutil"), &["attach", "-readonly", "-nobrowse", "-mountpoint", &mnt_s, &pkg_s]) {
+        // `diskutil image` is the current tool; hdiutil, deprecated since macOS 27, is for older
+        // systems. Disk images now and then fail with "Resource busy" on a busy Mac: three tries.
+        let attach = || {
+            run(Path::new("diskutil"), &["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", &mnt_s, &pkg_s])
+                || run(Path::new("hdiutil"), &["attach", "-readonly", "-nobrowse", "-mountpoint", &mnt_s, &pkg_s])
+        };
+        if !(0..3).any(|i| {
+            if i > 0 {
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            attach()
+        }) {
             return Err(bad());
         }
         let app = format!("{mnt_s}/openGym Server.app");
         let copied = run(Path::new("ditto"), &[&app, &format!("{into_s}/openGym Server.app")]);
-        run(Path::new("hdiutil"), &["detach", &mnt_s]);
+        let _ = run(Path::new("diskutil"), &["eject", &mnt_s]) || run(Path::new("hdiutil"), &["detach", &mnt_s]);
         let _ = fs::remove_dir(&mnt);
         copied.then_some(()).ok_or_else(bad)
     } else {
@@ -203,7 +225,7 @@ pub fn is_staged(p: &Paths) -> bool {
 
 /// `update/` holds nothing worth keeping: a broken download, or a build that isn't newer than ours.
 pub fn stale(root: &Path, ours: Option<&str>) -> bool {
-    root.join("update").exists() && ready(root).is_none_or(|r| !ours.is_some_and(|o| newer_build(&r, o)))
+    root.join("update").exists() && ready(root).is_none_or(|r| !ours.is_some_and(|o| newer_build(&r, o))) && download_lock(root).is_ok()
 }
 
 /// The install's folder can be swapped (its parent is writable).
@@ -228,11 +250,15 @@ pub fn start_install(p: &Paths) -> Result<(), String> {
 }
 
 /// Waits until a process has ended, at most `limit`.
-pub fn wait_gone(pid: u32, limit: Duration) {
+pub fn wait_gone(pid: u32, limit: Duration) -> bool {
     let t = Instant::now();
-    while cmd::pid_alive(pid) && t.elapsed() < limit {
+    while cmd::pid_alive(pid) {
+        if t.elapsed() >= limit {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(200));
     }
+    true
 }
 
 #[cfg(test)]
@@ -478,6 +504,26 @@ mod tests {
     }
 
     #[test]
+    fn one_download_at_a_time() {
+        let p = temp("stage-lock");
+        let held = download_lock(&p.root).unwrap();
+        assert_eq!(download_lock(&p.root).unwrap_err(), BUSY);
+        // The icon's half-made copy stays while the command line's download waits its turn.
+        fs::create_dir_all(p.root.join("update")).unwrap();
+        fs::write(p.root.join("update").join("part"), "x").unwrap();
+        let k = key();
+        let pkg = package("9.9.9-1");
+        let r = serve(pkg.clone(), pkg.len(), &k);
+        assert_eq!(stage(&p, &r, k.public_key().as_ref()).unwrap_err(), BUSY);
+        assert!(p.root.join("update").join("part").exists());
+        assert!(!stale(&p.root, Some("1.0.0-1")), "a download in progress isn't stale");
+        drop(held);
+        assert!(stale(&p.root, Some("1.0.0-1")));
+        assert!(download_lock(&p.root).is_ok(), "free again once the first is done");
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[test]
     fn stage_cut_download_leaves_nothing() {
         let p = temp("stage-cut");
         let k = key();
@@ -560,11 +606,16 @@ mod tests {
         let log = std::env::temp_dir().join(format!("ogs-wait-{}.log", std::process::id()));
         let pid = crate::cmd::spawn_detached(Path::new("sleep"), &["1"], &log).unwrap();
         let t = std::time::Instant::now();
-        wait_gone(pid, Duration::from_secs(30));
+        assert!(wait_gone(pid, Duration::from_secs(30)));
         assert!(t.elapsed() < Duration::from_secs(5));
         let t = std::time::Instant::now();
-        wait_gone(pid, Duration::from_secs(30));
+        assert!(wait_gone(pid, Duration::from_secs(30)));
         assert!(t.elapsed() < Duration::from_secs(1));
+        // Still running at the limit: false, so a hung icon can be stopped.
+        let pid = crate::cmd::spawn_detached(Path::new("sleep"), &["30"], &log).unwrap();
+        assert!(!wait_gone(pid, Duration::from_millis(300)));
+        crate::cmd::kill(pid);
+        assert!(wait_gone(pid, Duration::from_secs(5)), "killed");
         let _ = fs::remove_file(log);
     }
 
@@ -578,7 +629,8 @@ mod tests {
         fs::write(res.join("build.txt"), "9.9.9-1\n").unwrap();
         let dmg = d.join("p.dmg");
         let (src, dmg_s) = (d.join("src").to_string_lossy().into_owned(), dmg.to_string_lossy().into_owned());
-        assert!(cmd::capture("hdiutil", &["create", "-quiet", "-srcfolder", &src, "-format", "ULFO", &dmg_s], Duration::from_secs(120)).unwrap().0);
+        let made = |c: &str, a: &[&str]| cmd::capture(c, a, Duration::from_secs(120)).is_some_and(|r| r.0);
+        assert!(made("diskutil", &["image", "create", "from", "--format", "ULFO", &src, &dmg_s]) || made("hdiutil", &["create", "-quiet", "-srcfolder", &src, "-format", "ULFO", &dmg_s]));
         unpack(&dmg, &d.join("out")).unwrap();
         assert!(staged_resources(&d.join("out"), "macos-arm64").join("build.txt").is_file());
         assert!(!d.join("out").join(".mnt").exists(), "still mounted");

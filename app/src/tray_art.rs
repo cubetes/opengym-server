@@ -103,7 +103,7 @@ pub fn portal_u32(v: &gio::glib::Variant) -> Option<u32> {
 /// color-scheme 0 none / 1 dark / 2 light, contrast 0 normal / 1 high. None: not answered.
 #[cfg(target_os = "linux")]
 pub fn portal_appearance() -> (Option<u32>, Option<u32>) {
-    use gio::glib::ToVariant;
+    use gio::prelude::*;
     let Ok(bus) = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) else {
         return (None, None);
     };
@@ -204,7 +204,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn portal_answers_unwrapped() {
-        use gio::glib::{ToVariant, Variant};
+        use gio::glib::Variant;
+        use gio::prelude::*;
         let v = |n: u32| Variant::from_variant(&n.to_variant());
         assert_eq!(portal_u32(&(v(2),).to_variant()), Some(2), "ReadOne: (v)");
         assert_eq!(portal_u32(&(Variant::from_variant(&v(1)),).to_variant()), Some(1), "Read: (v) holding v");

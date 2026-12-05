@@ -36,9 +36,10 @@ window-vibrancy = { version = "0.8", optional = true }
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = { version = "4", optional = true }
 
-# Already built for tao and tray-icon: the tray reads the taskbar's theme, icon size and high contrast.
+# Already built for tao and tray-icon: the tray reads the taskbar's theme, icon size and high
+# contrast, and sends its messages to tray.log.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = ["Win32_Graphics_Gdi", "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", optional = true, features = ["Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Accessibility", "Win32_UI_WindowsAndMessaging"] }
 
 # Already built for the Linux tray (GTK): reads the desktop's light/dark style and high contrast.
 [target.'cfg(target_os = "linux")'.dependencies]

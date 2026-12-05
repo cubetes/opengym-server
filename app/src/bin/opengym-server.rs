@@ -170,7 +170,12 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     let Some((icon, after)) = update_flags(flags) else { return usage() };
     if let Some(pid) = after {
         // The icon quits once it has started us; Windows can't move its folder while it runs.
-        update::wait_gone(pid, Duration::from_secs(30));
+        // One that hangs is stopped, or it would stay beside the new icon.
+        if !update::wait_gone(pid, Duration::from_secs(30)) {
+            eprintln!("The old icon didn't quit, so it was stopped.");
+            cmd::kill(pid);
+            update::wait_gone(pid, Duration::from_secs(10));
+        }
     }
     if flags.is_empty() && !update::is_staged(p) && p.resources == flows::installed_resources(p) && let Some(code) = newest_release(p) {
         return code;

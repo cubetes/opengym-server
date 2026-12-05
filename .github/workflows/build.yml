@@ -200,8 +200,8 @@ jobs:
           mv "$S" "$H/update"
           "$H/update/$NEW/$(basename "$SRC")/$BIN" update --then-icon --after "$PID" > "$RUNNER_TEMP/update.out" 2>&1 &
           UPD=$!
-          sleep 5
-          if [ "$RUNNER_OS" = Windows ]; then taskkill //PID "$PID" //F; else kill "$PID"; fi
+          # The old icon isn't told to quit (the panel's Install… would): like a hung one, the
+          # update has to stop it after 30 s.
           for _ in $(seq 300); do kill -0 "$UPD" 2>/dev/null || break; sleep 1; done
           CODE=0; wait "$UPD" || CODE=$?
           show() { echo "--- update"; cat "$RUNNER_TEMP/update.out"; echo "--- new icon"; cat "$H/logs/tray.log" 2>/dev/null || true; }
@@ -220,6 +220,9 @@ jobs:
           API=$(sed -n 's/^PORT=//p' "$H/.env" | tr -d '\r')
           curl -fsS "http://127.0.0.1:$API/api/health" > /dev/null || fail "the server doesn't answer after the update"
           [ "$ICONS" = 1 ] || fail "$ICONS icons are running, not 1"
+          grep -q "The old icon didn't quit, so it was stopped." "$RUNNER_TEMP/update.out" || fail "the hung old icon wasn't stopped by the update"
+          # The old icon was started outside the app, so its line is there only if it logs by itself.
+          [ "$(grep -c 'icon started' "$H/logs/tray.log")" -ge 2 ] || fail "the icons' messages aren't in tray.log"
           show
           if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM opengym-server-tray.exe; else pkill -f opengym-server-tray; fi
       - if: always()

@@ -270,7 +270,9 @@ mod tests {
     fn taken_port_is_named_not_fought_over() {
         let p = temp("port-taken");
         fs::create_dir_all(&p.logs).unwrap();
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // Below the systems' automatic ports (32768 and up), so no other test or program is handed
+        // this one once it is freed below.
+        let held = (20_000..30_000).find_map(|p| std::net::TcpListener::bind(("127.0.0.1", p)).ok()).unwrap();
         let port = held.local_addr().unwrap().port();
         let now = Instant::now();
         let mut k = Kid { name: "API", log: p.logs.join("api.log"), cwd: p.root.clone(), args: vec![], env: vec![], port, proc: None, since: now, delay: Duration::ZERO, due: now };

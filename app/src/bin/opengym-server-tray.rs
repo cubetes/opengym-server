@@ -535,8 +535,31 @@ fn start_flow(p: &Paths, q: &Paths) -> Option<Start> {
     first_flow(p.env_file().exists(), setup_unfinished, installed.as_deref(), build.as_deref(), media)
 }
 
+/// The icon's messages go to tray.log however it was started: at login, by `open` after an
+/// update, or by set-up. Only a run from a terminal keeps them on screen.
+fn log_to_file(p: &Paths) {
+    use std::io::IsTerminal;
+    if std::io::stderr().is_terminal() {
+        return;
+    }
+    let _ = fs::create_dir_all(&p.logs);
+    let Ok(f) = fs::OpenOptions::new().create(true).append(true).open(p.logs.join("tray.log")) else { return };
+    #[cfg(unix)]
+    unsafe {
+        libc::dup2(std::os::fd::AsRawFd::as_raw_fd(&f), 2);
+    }
+    // Rust asks Windows for the error handle on every write, so this redirects eprintln! too.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, SetStdHandle};
+        SetStdHandle(STD_ERROR_HANDLE, std::os::windows::io::IntoRawHandle::into_raw_handle(f));
+    }
+}
+
 fn main() {
     let p = Paths::current();
+    log_to_file(&p);
+    eprintln!("openGym Server {} icon started.", env!("CARGO_PKG_VERSION"));
     // Windows, Linux: once installed, the installed copy is the one that runs (as in the CLI).
     let q = Some(flows::installed(&p)).filter(|q| q.exe("opengym-server").exists()).unwrap_or_else(|| p.clone());
 

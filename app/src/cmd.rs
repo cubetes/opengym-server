@@ -102,6 +102,18 @@ pub fn pid_alive(pid: u32) -> bool {
         .is_some_and(|(_, out)| out.contains(&format!("\",\"{pid}\",")))
 }
 
+/// Stops one process at once, leaving anything it started running.
+pub fn kill(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(p) = i32::try_from(pid)
+        && p > 0
+    {
+        unsafe { libc::kill(p, libc::SIGKILL) };
+    }
+    #[cfg(windows)]
+    let _ = capture("taskkill", &["/PID", &pid.to_string(), "/F"], Duration::from_secs(10));
+}
+
 /// Stops a process and everything it started: politely first on Unix, then by force after 5 s.
 pub fn kill_tree(pid: u32) {
     #[cfg(unix)]
