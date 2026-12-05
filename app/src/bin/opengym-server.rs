@@ -181,7 +181,8 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
         return 1;
     }
     // Started in a window of its own by `opengym-server update` on Windows: keep the result on screen.
-    let own_window = cfg!(windows) && after.is_some() && !icon;
+    // Over SSH nobody can press Enter there: it just ends, freeing the download lock and update/.
+    let own_window = cfg!(windows) && after.is_some() && !icon && std::env::var_os("SSH_CONNECTION").is_none();
     let finish = |code: i32| {
         if own_window {
             println!("{}", if code == 0 { "Done. Press Enter to close this window." } else { "Press Enter to close this window." });
@@ -221,6 +222,8 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     // command line, the update stops it and starts it again afterwards.
     let installed_icon = Paths { resources: flows::installed_resources(p), ..p.clone() }.exe("opengym-server-tray");
     let icon = icon || (cfg!(windows) && update::is_staged(p) && cmd::kill_program(&installed_icon) > 0);
+    // Mac: an update that points the login items at this copy closes the old copy's icon.
+    let icon_was_up = cfg!(target_os = "macos") && cmd::is_running(&installed_icon);
     let code = run_in_terminal(&flows::upgrade(p), false);
     if code != 0 {
         // Never leave the server stopped.
@@ -228,6 +231,12 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     }
     if icon {
         flows::start_icon(p);
+    } else if icon_was_up {
+        // Where the app lives now (the login items may point at this copy since the update).
+        let now = Paths::current();
+        if !cmd::is_running(&Paths { resources: flows::installed_resources(&now), ..now.clone() }.exe("opengym-server-tray")) {
+            flows::start_icon(&now);
+        }
     }
     finish(code)
 }

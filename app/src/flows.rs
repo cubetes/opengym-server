@@ -431,13 +431,21 @@ pub fn upgrade(p: &Paths) -> Flow {
             && in_applications(running)
             && repoint(running, &p.install, build(&p.resources).as_deref(), build(&installed_resources(p)).as_deref())
         {
-            // launchd keeps a loaded job's old program: stop it, so the new login item is read afresh.
             let (s, old_icon) = (p.clone(), Paths { resources: installed_resources(p), ..p.clone() }.exe("opengym-server-tray"));
-            steps.push(Step::new("Stopping the old server", move |_| result(autostart::stop(&s).map(|()| None))));
-            steps.push(autostart_step(p, !autostart::has_tray_entry()));
+            let headless = !autostart::has_tray_entry();
+            // First, so nothing later can make it hand over to a copy that's on its way out.
             steps.push(Step::new("Closing the old copy's icon", move |_| {
                 cmd::kill_program(&old_icon);
-                done("This copy's icon stays")
+                done("Closed")
+            }));
+            steps.push(Step::new("Pointing the login items at this copy", move |_| {
+                // launchd keeps a loaded job's old program: stop it so the new item is read afresh.
+                // If that fails partway, the server is started again rather than left stopped.
+                let r = autostart::stop(&s).and_then(|()| autostart::install(&s, headless));
+                if r.is_err() {
+                    let _ = autostart::start(&s);
+                }
+                result(r.map(|_| None))
             }));
         }
     }

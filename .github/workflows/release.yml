@@ -33,7 +33,7 @@ jobs:
             # A version that never came out keeps its number (and its notes); a released one goes up,
             # and so does one whose release build is already running (that build has the old openGym).
             TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
-            RUNNING=$(gh run list --workflow build.yml --branch main --json status,event --jq '.[] | select(.event == "workflow_dispatch" and .status != "completed")')
+            RUNNING=$(gh run list --workflow build.yml --branch main --json status,displayTitle --jq '.[] | select(.displayTitle == "Release build" and .status != "completed")')
             if grep -q "^v${V//./\\.}-" <<<"$TAGS" || [ -n "$RUNNING" ]; then NEXT=${V%.*}.$((${V##*.} + 1)) FILES=3; else NEXT=$V FILES=1; fi
             echo "openGym $LATEST is out (we build $OURS): releasing openGym Server $NEXT."
             echo "$LATEST" > build/OPENGYM_TAG
@@ -49,7 +49,7 @@ jobs:
             TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
             if grep -q "^v${V//./\\.}-" <<<"$TAGS"; then
               echo "openGym $OURS is the newest, and openGym Server $V is out."
-            elif gh run list --workflow build.yml --branch main --json status,event --jq '.[] | select(.event == "workflow_dispatch" and .status != "completed")' | grep -q .; then
+            elif gh run list --workflow build.yml --branch main --json status,displayTitle --jq '.[] | select(.displayTitle == "Release build" and .status != "completed")' | grep -q .; then
               echo "openGym Server $V isn't out yet; a release build is running."
             else
               echo "openGym Server $V isn't out yet: building it again."

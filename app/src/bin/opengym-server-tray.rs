@@ -855,7 +855,8 @@ fn main() {
                 Some(PhoneStatus::On(address)) => open(address),
                 _ => open(PHONE_HELP),
             },
-            "install" => match update::start_install(&p) {
+            // Where the app lives now: a Mac copy may have re-pointed its login items since we started.
+            "install" => match update::start_install(&Paths { install: Paths::current().install, ..p.clone() }) {
                 // The downloaded copy waits for this icon to quit, installs, then starts the new icon.
                 Ok(()) => *control_flow = ControlFlow::Exit,
                 Err(e) => {

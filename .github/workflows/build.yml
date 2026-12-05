@@ -1,6 +1,8 @@
 # Builds and tests openGym Server on every system it ships for. With `release` on (by hand, or from
 # release.yml), a signed release is published once every test has passed.
 name: build
+# Release runs carry their own name, so release.yml can tell them from builds started to test.
+run-name: ${{ inputs.release && 'Release build' || github.event.head_commit.message || github.event.pull_request.title || 'build' }}
 
 on:
   push:
@@ -334,6 +336,9 @@ jobs:
           # On its own line, so a failing gh fails the step instead of passing the check.
           TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
           if grep -q "^v${VERSION//./\\.}-" <<<"$TAGS"; then echo "::error::openGym Server $VERSION is already released. Raise the version in app/Cargo.toml."; exit 1; fi
+          # Never an older version after a newer one: it would take "latest", which every app follows.
+          HIGHEST=$(sed -n 's/^v\([0-9.]*\)-[0-9]*$/\1/p' <<<"$TAGS" | sort -V | tail -1)
+          if [ -n "$HIGHEST" ] && [ "$(printf '%s\n%s\n' "$HIGHEST" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then echo "::error::openGym Server $HIGHEST is already out; $VERSION is older."; exit 1; fi
           # The openGym version of the last release: from its title, or (before 2.0.0) its tag.
           # Only a repo without releases has no last one; any other failure stops the release.
           LAST=""

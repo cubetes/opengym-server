@@ -106,6 +106,11 @@ pub fn pid_alive(pid: u32) -> bool {
         .is_some_and(|(_, out)| out.contains(&format!("\",\"{pid}\",")))
 }
 
+/// A copy of the program at `exe` is running (us included).
+pub fn is_running(exe: &Path) -> bool {
+    !running_copies(exe).is_empty()
+}
+
 /// Stops every running copy of the program at `exe` (but not us); returns how many.
 pub fn kill_program(exe: &Path) -> usize {
     let me = std::process::id();
@@ -134,7 +139,9 @@ fn running_copies(exe: &Path) -> Vec<u32> {
 #[cfg(windows)]
 fn running_copies(exe: &Path) -> Vec<u32> {
     // tasklist gives names only; the full path comes from the process list (-eq ignores case).
-    let path = exe.to_string_lossy().replace('\'', "''");
+    // Windows reports full paths with backslashes; ours can mix in forward ones (from settings).
+    let exe = std::path::absolute(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let path = exe.to_string_lossy().replace('/', "\\").replace('\'', "''");
     let script = format!("Get-CimInstance Win32_Process | Where-Object {{ $_.ExecutablePath -eq '{path}' }} | ForEach-Object {{ $_.ProcessId }}");
     capture("powershell", &["-NoProfile", "-Command", &script], Duration::from_secs(30)).map(|(_, out)| out.lines().filter_map(|l| l.trim().parse().ok()).collect()).unwrap_or_default()
 }
@@ -191,13 +198,14 @@ mod tests {
         thread::sleep(Duration::from_secs(30));
     }
 
-    #[cfg(unix)]
     #[test]
     fn kill_program_stops_only_that_program() {
-        let d = std::env::temp_dir().join(format!("ogs-killprog-{}", std::process::id()));
+        // Forward slashes, as a settings path can have on Windows; the match must not care.
+        let d = std::path::PathBuf::from(std::env::temp_dir().join(format!("ogs-killprog-{}", std::process::id())).to_string_lossy().replace('\\', "/"));
         fs::create_dir_all(&d).unwrap();
         // Copies of this test program, running only `sleeps_to_be_stopped` (macOS won't run a copy of /bin/sleep).
-        let (mine, other) = (d.join("my sleep"), d.join("my sleep 2"));
+        let exe = |n: &str| d.join(format!("{n}{}", std::env::consts::EXE_SUFFIX));
+        let (mine, other) = (exe("my sleep"), exe("my sleep 2"));
         for f in [&mine, &other] {
             fs::copy(std::env::current_exe().unwrap(), f).unwrap();
         }
@@ -206,6 +214,7 @@ mod tests {
         let b = spawn_detached(&other, &args, &d.join("b.log")).unwrap();
         thread::sleep(Duration::from_millis(500));
         assert!(pid_alive(a) && pid_alive(b));
+        assert!(is_running(&mine));
         assert_eq!(kill_program(&mine), 1);
         let gone = Instant::now();
         while pid_alive(a) && gone.elapsed() < Duration::from_secs(5) {
@@ -215,6 +224,7 @@ mod tests {
         assert!(pid_alive(b), "a program whose path only starts the same is left alone");
         kill(b);
         assert_eq!(kill_program(&d.join("nothing")), 0);
+        assert!(!is_running(&d.join("nothing")));
         let _ = fs::remove_dir_all(&d);
     }
     use std::time::Instant;
