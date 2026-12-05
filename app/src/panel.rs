@@ -1,12 +1,13 @@
 // What the tray panel shows, from the status: the band, the facts and the buttons (the page draws it).
 use crate::news::News;
-use crate::status::{self, State, Status};
+use crate::status::{self, Nutrition, State, Status};
 use crate::tailscale::PhoneStatus;
 use serde::Serialize;
 
 #[derive(Serialize, Debug, PartialEq, Clone)]
 pub struct Button {
-    /// The action the page sends back: open, restart, start, log, phone, install, quit, uninstall.
+    /// The action the page sends back: open, restart, start, log, phone, install, quit, uninstall,
+    /// open-nutrition, nutrition-setup, nutrition-log.
     pub id: &'static str,
     pub label: String,
 }
@@ -65,6 +66,18 @@ pub fn panel_state(s: Option<&Status>, phone: &PhoneStatus, bad_since: Option<u6
     if let Some(u) = s.update.as_deref().filter(|_| s.update_ready) {
         rows.push(row("update", "Update", u.split('-').next().unwrap_or(u).into(), Some(button("install", "Install…"))));
     }
+    if let Some(n) = &s.nutrition {
+        // On the phone with openGym but without an address of its own: say so.
+        let no_phone = s.phone.is_some() && !s.nutrition_address.as_deref().is_some_and(|a| a.starts_with("https://"));
+        let (value, action) = match n {
+            Nutrition::Up if no_phone => ("Running, no phone address".to_string(), Some(button("open-nutrition", "Open"))),
+            Nutrition::Up => ("Running".into(), Some(button("open-nutrition", "Open"))),
+            Nutrition::NotSetUp => ("Not set up".into(), Some(button("nutrition-setup", "Set up…"))),
+            Nutrition::Down => ("Stopped".into(), Some(button("nutrition-log", "Log"))),
+            Nutrition::Held(_) => ("Waiting for a backup".into(), Some(button("nutrition-log", "Log"))),
+        };
+        rows.push(row("nutrition", "Nutrition", value, action));
+    }
     rows.push(row("version", "Version", format!("{} · unofficial", status::version_label(s)), None));
     let at = |text: &str| bad_since.map_or(text.to_string(), |t| format!("{text} at {}", clock(t)));
     let (kind, title, sub, main, second) = match s.state {
@@ -101,6 +114,9 @@ mod tests {
             update_ready: false,
             flow_problem: None,
             problem: None,
+            nutrition: None,
+            nutrition_version: None,
+            nutrition_address: None,
         }
     }
 
@@ -176,6 +192,26 @@ mod tests {
         assert_eq!((row(&p, "phone").value.as_str(), &row(&p, "phone").action), ("Needs Tailscale", &Some(b("phone", "How…"))));
         let p = panel_state(Some(&s), &PhoneStatus::NotReady("Sign in to Tailscale".into()), None, "2026-11-29", NOW, vec![]);
         assert_eq!((row(&p, "phone").value.as_str(), &row(&p, "phone").action), ("Sign in to Tailscale", &Some(b("phone", "How…"))));
+    }
+
+    #[test]
+    fn panel_has_nutrition_row() {
+        let mut s = status(State::Up);
+        let p = |s: &Status| panel_state(Some(s), &PhoneStatus::Ready, None, "2026-11-29", NOW, vec![]);
+        assert!(p(&s).rows.iter().all(|r| r.key != "nutrition"), "a copy without openNutrition");
+        s.nutrition = Some(Nutrition::Up);
+        s.phone = None;
+        assert_eq!((row(&p(&s), "nutrition").value.as_str(), &row(&p(&s), "nutrition").action), ("Running", &Some(b("open-nutrition", "Open"))));
+        s.phone = Some("https://m.ts.net".into());
+        assert_eq!(row(&p(&s), "nutrition").value, "Running, no phone address");
+        s.nutrition_address = Some("https://m.ts.net:8443".into());
+        assert_eq!(row(&p(&s), "nutrition").value, "Running");
+        s.nutrition = Some(Nutrition::NotSetUp);
+        assert_eq!(row(&p(&s), "nutrition").action, Some(b("nutrition-setup", "Set up…")));
+        s.nutrition = Some(Nutrition::Held("x".into()));
+        assert_eq!((row(&p(&s), "nutrition").value.as_str(), &row(&p(&s), "nutrition").action), ("Waiting for a backup", &Some(b("nutrition-log", "Log"))));
+        let keys: Vec<&str> = p(&s).rows.iter().map(|r| r.key).collect();
+        assert_eq!(keys, ["sync", "backup", "phone", "nutrition", "version"]);
     }
 
     #[test]

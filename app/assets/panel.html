@@ -210,7 +210,7 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
 </main>
 <script>
 'use strict'
-const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'install', 'quit', 'uninstall', 'settings', 'news', 'news-seen']
+const HANDLED = ['open', 'restart', 'start', 'log', 'phone', 'install', 'quit', 'uninstall', 'settings', 'news', 'news-seen', 'open-nutrition', 'nutrition-setup', 'nutrition-log']
 // The actions that ask first: the question and its button.
 const QUESTIONS = {
   restart: [() => 'Restart now? openGym is unreachable for a few seconds.', 'Restart'],
@@ -221,6 +221,7 @@ const ICON = {
   backup: 'M3 5h18v4H3zM5 9v10h14V9M10 13h4',
   phone: 'M8 2h8a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1zM11 18h2',
   update: 'M12 4v11M7 10l5 5 5-5M5 20h14',
+  nutrition: 'M12 8c-2.5-2-7-1.5-7 3.5S8 21 10 21c1 0 1.3-.5 2-.5s1 .5 2 .5c2 0 5-4.5 5-9.5S14.5 6 12 8zM12 8c0-2.5 1.2-4 3-5',
   version: 'M3 12V4h8l10 10-8 8zM7.5 7.5h.01',
   open: 'M7 17L17 7M9 7h8v8',
   start: 'M8 5l11 7-11 7z',

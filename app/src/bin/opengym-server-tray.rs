@@ -621,12 +621,13 @@ fn main() {
     let (phone_i, update_i) = (item("Phone access…", true), item("", true));
     let (open_i, settings_i, restart_i, log_i, uninstall_i, quit_i) =
         (item("Open openGym", true), item("Settings…", true), item("Restart server", true), item("Show log", true), item("Uninstall…", true), item("Quit icon", true));
+    let nutrition_i = item("Open openNutrition", true);
     // Linux trays give no click, only the menu: its first item opens the panel.
     let linux = cfg!(all(unix, not(target_os = "macos")));
     let (panel_i, sep_top, sep) = (item("Open panel…", true), PredefinedMenuItem::separator(), PredefinedMenuItem::separator());
     let menu = Menu::new();
     let mut items: Vec<&dyn IsMenuItem> = if linux { vec![&panel_i, &sep_top] } else { vec![] };
-    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &settings_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
+    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &nutrition_i, &settings_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
     menu.append_items(&items).expect("menu");
     let update_at = if linux { 6 } else { 4 };
 
@@ -869,7 +870,7 @@ fn main() {
                 }
             }
             Event::UserEvent(Ev::Menu(e)) => {
-                let named = [(&panel_i, "panel"), (&open_i, "open"), (&settings_i, "settings"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
+                let named = [(&panel_i, "panel"), (&open_i, "open"), (&nutrition_i, "open-nutrition"), (&settings_i, "settings"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
                 action = named.iter().find(|(i, _)| i.id() == &e.id).map(|(_, a)| a.to_string());
             }
             Event::UserEvent(Ev::Quit) => *control_flow = ControlFlow::Exit,
@@ -890,6 +891,20 @@ fn main() {
                 },
             },
             "open" => open(&settings::address(&fs::read_to_string(q.env_file()).unwrap_or_default())),
+            // Its own address: the phone one once published, else this computer's.
+            "open-nutrition" => match fs::read_to_string(q.nutrition_env()).ok().and_then(|t| settings::env_value(&t, "APP_URL")) {
+                Some(url) => open(&url),
+                None => {
+                    show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));
+                }
+            },
+            "nutrition-setup" => {
+                show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));
+            }
+            "nutrition-log" => {
+                let log = q.logs.join("nutrition.log");
+                open(&if log.exists() { log } else { q.logs.clone() }.to_string_lossy());
+            }
             "phone" => match last.as_ref().map(|s| &s.phone) {
                 Some(PhoneStatus::Ready) => {
                     show_flow(&mut current, flows::phone(&q, false), Some(q.env_file()));
@@ -1037,6 +1052,9 @@ mod tests {
             update_ready: false,
             flow_problem: None,
             problem: None,
+            nutrition: None,
+            nutrition_version: None,
+            nutrition_address: None,
         }
     }
 
