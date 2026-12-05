@@ -125,7 +125,7 @@ pub fn portal_u32(v: &gio::glib::Variant) -> Option<u32> {
 
 /// A D-Bus answer's value under its wrappers: (v), (v) holding v, and so on.
 #[cfg(target_os = "linux")]
-fn innermost<T: gio::glib::FromVariant>(v: &gio::glib::Variant) -> Option<T> {
+fn innermost<T: gio::prelude::FromVariant>(v: &gio::glib::Variant) -> Option<T> {
     let mut v = v.clone();
     // A few layers at most; 8 is plenty.
     for _ in 0..8 {

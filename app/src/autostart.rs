@@ -365,10 +365,10 @@ mod tests {
     #[test]
     fn mac_app_found_from_its_login_item() {
         let at = |exe: &str| bundle_from_plist(&launchd_plist(LABEL, &[exe, "run"], true));
-        assert_eq!(at("/Applications/openGym Server.app/Contents/MacOS/opengym-server"), Some(PathBuf::from("/Applications/openGym Server.app")));
+        assert_eq!(at("/Applications/openGym Server.app/Contents/MacOS/opengym-server"), Some(std::path::PathBuf::from("/Applications/openGym Server.app")));
         // Wherever set-up found it: ~/Applications, or a copy Finder renamed.
-        assert_eq!(at("/Users/u/Applications/openGym Server 2.app/Contents/MacOS/opengym-server"), Some(PathBuf::from("/Users/u/Applications/openGym Server 2.app")));
-        assert_eq!(at("/Users/u/Apps & <Tools>/openGym Server.app/Contents/MacOS/opengym-server"), Some(PathBuf::from("/Users/u/Apps & <Tools>/openGym Server.app")));
+        assert_eq!(at("/Users/u/Applications/openGym Server 2.app/Contents/MacOS/opengym-server"), Some(std::path::PathBuf::from("/Users/u/Applications/openGym Server 2.app")));
+        assert_eq!(at("/Users/u/Apps & <Tools>/openGym Server.app/Contents/MacOS/opengym-server"), Some(std::path::PathBuf::from("/Users/u/Apps & <Tools>/openGym Server.app")));
         assert_eq!(at("/opt/opengym-server"), None);
         assert_eq!(bundle_from_plist("not a plist"), None);
     }
