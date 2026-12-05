@@ -183,9 +183,11 @@ publishes a release only if every test passes. A version on `main` that isn't re
 build failed, or it was raised by hand) is built again by the next daily run, until it is out.
 
 To release a change to this app, raise the version (2.0 → 2.1 for a feature; 3.0 when an update
-needs care), write what changed in `build/whats-new/<version>.md`, push, then run `build.yml` on
-`main` with `release` on (or let the daily run do it). A release that doesn't change openGym needs
-that file; the release job refuses one without it.
+needs care), write what changed under `## <version>` in `CHANGELOG.md`, push, then run `build.yml`
+on `main` with `release` on (or let the daily run do it). The release job refuses a version without
+its section, and one that runs a newer openGym without the line `- New: runs openGym <version>.`
+(the daily run writes that line itself). The same lines are the release page's "What's new" and the
+app's "What's new" note after an update.
 
 The release job signs `SHA256SUMS` with the `UPDATE_SIGNING_KEY` secret (an Ed25519 key in PEM). It
 refuses to sign unless that key matches `RELEASE_KEY_HEX` in `app/src/update.rs`, the public key

@@ -74,6 +74,8 @@ jobs:
       - if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -yq libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libwebkit2gtk-4.1-dev
       - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: python3 build/changelog.py test
       - run: cargo test --manifest-path app/Cargo.toml --features tray
       - run: build/package.sh ${{ matrix.target }} "$RUNNER_TEMP/prepared" ${{ github.run_number }}
       - uses: actions/upload-artifact@v4
@@ -346,8 +348,9 @@ jobs:
           [ -z "$TAGS" ] || LAST=$(gh release view --json name,tagName --jq '.name + "|" + .tagName')
           PREV=$(sed -n 's/.*(openGym \([0-9.]*\)).*/\1/p' <<<"$LAST")
           [ -n "$PREV" ] || PREV=$(sed -n 's/.*|v\([0-9.]*\)-[0-9]*$/\1/p' <<<"$LAST")
-          # A release that doesn't change openGym says what changed in the app.
-          if [ "$PREV" = "${TAG#v}" ] && [ ! -s "build/whats-new/$VERSION.md" ]; then echo "::error::openGym Server $VERSION doesn't change openGym: write what's new in build/whats-new/$VERSION.md."; exit 1; fi
+          # Every release says what's new in CHANGELOG.md, including a newer openGym.
+          NEWS=$(python3 build/changelog.py section "$VERSION") || { echo "::error::Write what's new for $VERSION under '## $VERSION' in CHANGELOG.md."; exit 1; }
+          if [ "$PREV" != "${TAG#v}" ] && ! grep -qF "runs openGym ${TAG#v}." <<<"$NEWS"; then echo "::error::$VERSION runs openGym ${TAG#v}: add '- New: runs openGym ${TAG#v}.' to its section in CHANGELOG.md."; exit 1; fi
           echo "PREV_OPENGYM=$PREV" >> "$GITHUB_ENV"
       - name: Checksums
         run: |
@@ -375,11 +378,8 @@ jobs:
           BUILD=$(find out -name '*-linux-x64.tar.gz' -exec basename {} \; | sed -n 's/^openGym-Server-\(.*\)-linux-x64\.tar\.gz$/\1/p')
           VERSION=${BUILD%-*} OPENGYM=${TAG#v}
           [ "$BUILD" = "$VERSION-$GITHUB_RUN_NUMBER" ] || { echo "::error::Unexpected package name: $BUILD"; exit 1; }
-          # What's new: the app's own notes for this version, then openGym's when it changed.
-          NEWS=$(cat "build/whats-new/$VERSION.md" 2>/dev/null || true)
-          if [ "$PREV_OPENGYM" != "$OPENGYM" ]; then
-            NEWS=$(printf '%s\n%s' "$NEWS" "- **openGym $OPENGYM.** What changed in openGym is in [its own release notes](https://github.com/DuarteSantos8/openGym/releases/tag/v$OPENGYM).")
-          fi
+          # What's new: this version's lines in CHANGELOG.md (the app shows the same after an update).
+          NEWS=$(python3 build/changelog.py section "$VERSION")
           # perl, not sed: the notes are free text (slashes, ampersands).
           NEWS="$NEWS" VERSION="$VERSION" OPENGYM="$OPENGYM" BUILD="$BUILD" perl -pe 's/\{(NEWS|VERSION|OPENGYM|BUILD)\}/$ENV{$1}/g' build/release-notes.md > "$RUNNER_TEMP/notes.md"
           grep -q '{[A-Z]*}' "$RUNNER_TEMP/notes.md" && { echo "::error::A placeholder is left in the notes."; exit 1; }

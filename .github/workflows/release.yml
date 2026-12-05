@@ -39,7 +39,8 @@ jobs:
             echo "$LATEST" > build/OPENGYM_TAG
             perl -0pi -e "s/^version = \"\Q$V\E\"$/version = \"$NEXT\"/m" app/Cargo.toml
             perl -0pi -e "s/(name = \"opengym-server\"\nversion = )\"\Q$V\E\"/\$1\"$NEXT\"/" app/Cargo.lock
-            [ "$(git diff --numstat | wc -l)" -eq "$FILES" ] || { git diff; echo "::error::The version change didn't touch exactly $FILES files."; exit 1; }
+            python3 build/changelog.py opengym "$NEXT" "${LATEST#v}"
+            [ "$(git diff --numstat -- . ":!CHANGELOG.md" | wc -l)" -eq "$FILES" ] || { git diff; echo "::error::The version change didn't touch exactly $FILES files."; exit 1; }
             # A push with this token starts no build of its own; the release build below is the one.
             git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -qam "openGym Server $NEXT: openGym ${LATEST#v}"
             git push -q origin HEAD:main
