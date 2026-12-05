@@ -90,13 +90,14 @@ fn ini_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
 #[cfg(target_os = "linux")]
 pub fn portal_u32(v: &gio::glib::Variant) -> Option<u32> {
     let mut v = v.clone();
-    for _ in 0..4 {
+    // A few layers at most: (v), (v) holding v, and the boxing each call adds. 8 is plenty.
+    for _ in 0..8 {
         if let Some(n) = v.get::<u32>() {
             return Some(n);
         }
         v = v.as_variant().or_else(|| (v.is_container() && v.n_children() > 0).then(|| v.child_value(0)))?;
     }
-    None
+    v.get::<u32>()
 }
 
 /// The Linux desktop's style and contrast from the settings portal (GNOME, KDE and others):
