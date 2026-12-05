@@ -63,7 +63,19 @@ impl Paths {
         let home = std::env::home_dir().unwrap_or_default();
         let exe = std::env::current_exe().unwrap_or_default();
         let icloud = os == Os::Mac && home.join(ICLOUD).is_dir();
-        paths_for(os, &home, &var, resources_dir(&exe), icloud)
+        let mut p = paths_for(os, &home, &var, resources_dir(&exe), icloud);
+        // The Mac app lives wherever set-up found it (~/Applications, or a copy Finder renamed): its
+        // login item says where, and updates replace that copy. Before set-up: /Applications.
+        if os == Os::Mac
+            && var("OPENGYM_SERVER_HOME").is_none()
+            && let Some(app) = std::fs::read_to_string(home.join("Library").join("LaunchAgents").join(format!("{}.plist", crate::autostart::LABEL)))
+                .ok()
+                .and_then(|t| crate::autostart::bundle_from_plist(&t))
+                .filter(|a| a.is_dir())
+        {
+            p.install = app;
+        }
+        p
     }
 }
 

@@ -182,7 +182,8 @@ jobs:
             eval "$(dbus-launch --sh-syntax)" # a session bus here, so $! below is the icon itself
           fi
           if [ "$RUNNER_OS" = Windows ]; then
-            PID=$(powershell -NoProfile -Command "(Start-Process -FilePath '$(cygpath -w "$TRAY")' -PassThru).Id" | tr -d '\r')
+            # Started inside the install folder: the update must still be able to replace it.
+            PID=$(powershell -NoProfile -Command "(Start-Process -FilePath '$(cygpath -w "$TRAY")' -WorkingDirectory '$(cygpath -w "$H/app")' -PassThru).Id" | tr -d '\r')
           else
             "$TRAY" > "$RUNNER_TEMP/old-tray.log" 2>&1 &
             PID=$!

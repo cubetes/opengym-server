@@ -476,8 +476,8 @@ fn watch(p: Paths, q: Paths, proxy: EventLoopProxy<Ev>, poke: mpsc::Receiver<()>
             handover_failed = true;
             notify("The updated openGym icon didn't start, so this one stays. Its reason is in tray.log.");
         }
-        if !downloading.load(Ordering::SeqCst) && update::stale(&p.root, ours.as_deref()) {
-            let _ = fs::remove_dir_all(p.root.join("update")); // Windows: a file in use is retried next round
+        if !downloading.load(Ordering::SeqCst) {
+            update::clear_stale(&p.root, ours.as_deref()); // Windows: a file in use is retried next round
         }
         let status = status::read(&q);
         if !downloading.load(Ordering::SeqCst) && update::should_download(status.update.as_deref(), status.update_ready, tried_at, now) {
@@ -558,6 +558,8 @@ fn log_to_file(p: &Paths) {
 
 fn main() {
     let p = Paths::current();
+    // Out of the app's folder (wherever it was started from): Windows can't replace it otherwise.
+    let _ = std::env::set_current_dir(&p.root);
     log_to_file(&p);
     eprintln!("openGym Server {} icon started.", env!("CARGO_PKG_VERSION"));
     // Windows, Linux: once installed, the installed copy is the one that runs (as in the CLI).
@@ -958,7 +960,7 @@ mod tests {
         Status {
             state,
             version: "1.4.5".into(),
-            build: Some("1.4.5-1".into()),
+            build: Some("2.0.0-1".into()),
             last_sync: Some(1_790_000_000 - 300),
             last_backup: Some("2026-11-29".into()),
             phone: None,
@@ -977,7 +979,7 @@ mod tests {
             t,
             Texts {
                 status: "● openGym is running".into(),
-                version: format!("Version {} · openGym 1.4.5 · Unofficial server", env!("CARGO_PKG_VERSION")),
+                version: "Version 2.0.0 · openGym 1.4.5 · Unofficial server".into(),
                 activity: "Last sync 5 minutes ago · Last backup today".into(),
                 phone: "Turn on phone access…".into(),
                 update: None,

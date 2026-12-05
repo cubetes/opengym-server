@@ -18,7 +18,8 @@ const HELP: &str = "openGym Server (unofficial): runs openGym on this computer.
   opengym-server logs [-f]           print the server log (-f: keep following it)
   opengym-server backup              make today's copy of your data now
   opengym-server phone on [--yes]    phone access through Tailscale Serve
-  opengym-server update              install the newest release (or, after new app files are in place, restart onto them)
+  opengym-server update              install the newest release (or, after new app files are in place, restart onto them);
+                                     on Windows it continues in a window of its own
   opengym-server uninstall [--yes]   stop, remove start entries and phone access; keeps your data
   opengym-server open                open openGym in the browser
   opengym-server run                 the server itself (the computer starts it; not for people)
@@ -62,14 +63,17 @@ fn status(p: &Paths, json: bool) -> i32 {
             State::Down => "openGym is not running",
         }
     );
-    let build = s.build.as_deref().and_then(|b| b.rsplit_once('-')).map(|(_, n)| format!(" (build {n})")).unwrap_or_default();
-    println!("Version {}{build} · openGym {} · Unofficial server", env!("CARGO_PKG_VERSION"), s.version);
+    // The copy whose files are read, not necessarily this program (run from source: no build.txt).
+    let app = s.build.as_deref().map_or_else(|| env!("CARGO_PKG_VERSION").to_string(), status::build_label);
+    println!("Version {app} · openGym {} · Unofficial server", s.version);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     println!("Last sync: {}", s.last_sync.map_or("never".into(), |t| status::ago(t, now)));
     println!("Last backup: {}", s.last_backup.as_deref().unwrap_or("none yet"));
     println!("Phone: {}", s.phone.as_deref().unwrap_or("off (turn it on with: opengym-server phone on)"));
     if let Some(u) = s.update {
-        println!("Update available: {}. Install it from the icon, or run: opengym-server update", status::build_label(&u));
+        // The icon offers Install only once the update is downloaded and checked.
+        let how = if s.update_ready { "Install it from the icon, or run" } else { "Run" };
+        println!("Update available: {}. {how}: opengym-server update", status::build_label(&u));
     }
     if let Some(f) = s.flow_problem {
         println!("{f}");
@@ -177,6 +181,22 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
             update::wait_gone(pid, Duration::from_secs(10));
         }
     }
+    // A downloaded copy installs from update/: it holds the download lock meanwhile, so the icon
+    // neither downloads over it nor clears it. The copy that started it may still hold it briefly.
+    let _lock = if update::is_staged(p) {
+        match update::wait_for_lock(&p.root, Duration::from_secs(30)) {
+            Ok(lock) => Some(lock),
+            Err(e) => {
+                eprintln!("{e}");
+                if icon {
+                    flows::start_icon(p);
+                }
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
     if flags.is_empty() && !update::is_staged(p) && p.resources == flows::installed_resources(p) && let Some(code) = newest_release(p) {
         return code;
     }

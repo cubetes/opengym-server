@@ -184,17 +184,29 @@ fn unpack(pkg: &Path, into: &Path) -> Result<(), String> {
             run(Path::new("diskutil"), &["image", "attach", "--readOnly", "--nobrowse", "--mountPoint", &mnt_s, &pkg_s])
                 || run(Path::new("hdiutil"), &["attach", "-readonly", "-nobrowse", "-mountpoint", &mnt_s, &pkg_s])
         };
-        if !(0..3).any(|i| {
-            if i > 0 {
-                std::thread::sleep(Duration::from_secs(5));
+        let tries = |f: &dyn Fn() -> bool| {
+            (0..3).any(|i| {
+                if i > 0 {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                f()
+            })
+        };
+        // Left mounted inside update/, the image would keep that folder from being cleared.
+        let detach = || {
+            tries(&|| run(Path::new("diskutil"), &["eject", &mnt_s]) || run(Path::new("hdiutil"), &["detach", &mnt_s]))
+                || run(Path::new("hdiutil"), &["detach", "-force", &mnt_s])
+        };
+        if !tries(&attach) {
+            // An attach stopped by its time limit may still have mounted.
+            if fs::read_dir(&mnt).is_ok_and(|mut d| d.next().is_some()) {
+                detach();
             }
-            attach()
-        }) {
             return Err(bad());
         }
         let app = format!("{mnt_s}/openGym Server.app");
         let copied = run(Path::new("ditto"), &[&app, &format!("{into_s}/openGym Server.app")]);
-        let _ = run(Path::new("diskutil"), &["eject", &mnt_s]) || run(Path::new("hdiutil"), &["detach", &mnt_s]);
+        detach();
         let _ = fs::remove_dir(&mnt);
         copied.then_some(()).ok_or_else(bad)
     } else {
@@ -225,7 +237,26 @@ pub fn is_staged(p: &Paths) -> bool {
 
 /// `update/` holds nothing worth keeping: a broken download, or a build that isn't newer than ours.
 pub fn stale(root: &Path, ours: Option<&str>) -> bool {
-    root.join("update").exists() && ready(root).is_none_or(|r| !ours.is_some_and(|o| newer_build(&r, o))) && download_lock(root).is_ok()
+    root.join("update").exists() && ready(root).is_none_or(|r| !ours.is_some_and(|o| newer_build(&r, o)))
+}
+
+/// Clears a stale update/ while holding the download lock, so a download or install that starts
+/// meanwhile can't lose its files. True when it was cleared.
+pub fn clear_stale(root: &Path, ours: Option<&str>) -> bool {
+    let Ok(_lock) = download_lock(root) else { return false };
+    stale(root, ours) && fs::remove_dir_all(root.join("update")).is_ok()
+}
+
+/// The download lock, waiting up to `limit` for whoever holds it (the copy that started us).
+pub fn wait_for_lock(root: &Path, limit: Duration) -> Result<fs::File, String> {
+    let t = Instant::now();
+    loop {
+        match download_lock(root) {
+            Err(e) if t.elapsed() >= limit => return Err(e),
+            Err(_) => std::thread::sleep(Duration::from_millis(200)),
+            ok => return ok,
+        }
+    }
 }
 
 /// The install's folder can be swapped (its parent is writable).
@@ -516,10 +547,19 @@ mod tests {
         let r = serve(pkg.clone(), pkg.len(), &k);
         assert_eq!(stage(&p, &r, k.public_key().as_ref()).unwrap_err(), BUSY);
         assert!(p.root.join("update").join("part").exists());
-        assert!(!stale(&p.root, Some("1.0.0-1")), "a download in progress isn't stale");
+        assert!(!clear_stale(&p.root, Some("1.0.0-1")), "a download in progress isn't cleared");
+        assert!(p.root.join("update").join("part").exists());
+        assert!(wait_for_lock(&p.root, Duration::from_millis(300)).is_err());
         drop(held);
-        assert!(stale(&p.root, Some("1.0.0-1")));
-        assert!(download_lock(&p.root).is_ok(), "free again once the first is done");
+        assert!(clear_stale(&p.root, Some("1.0.0-1")));
+        assert!(!p.root.join("update").exists());
+        // An install waits for the copy that started it to let go.
+        let held = download_lock(&p.root).unwrap();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert!(wait_for_lock(&p.root, Duration::from_secs(5)).is_ok(), "free again once the first is done");
         fs::remove_dir_all(&p.root).unwrap();
     }
 

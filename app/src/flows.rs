@@ -128,7 +128,7 @@ fn swap_in(from: &Path, to: &Path, before_swap: impl FnOnce() -> Result<(), Stri
     before_swap()?;
     let _ = fs::remove_dir_all(&old);
     if to.exists() {
-        fs::rename(to, &old).map_err(|e| format!("Couldn't replace the old app files: {e}. Quit the openGym Server icon and try again."))?;
+        fs::rename(to, &old).map_err(|e| format!("Couldn't replace the old app files: {e}. Quit the openGym Server icon, close any window open in {}, and try again.", to.display()))?;
     }
     if let Err(e) = fs::rename(&new, to) {
         let _ = fs::rename(&old, to);

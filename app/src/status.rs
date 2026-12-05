@@ -94,10 +94,17 @@ pub fn read(p: &Paths) -> Status {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let build = fs::read_to_string(p.resources.join("build.txt")).ok().map(|b| b.trim().to_string());
     // No build.txt = run from source: nothing to update, and GitHub isn't asked.
-    let newer = build.as_deref().and_then(|b| upstream(&p.root, now, &|| update::latest().map(|r| r.build)).filter(|u| update::newer_build(u, b)));
+    let cached = build.as_deref().and_then(|b| upstream(&p.root, now, &|| update::latest().map(|r| r.build)).filter(|u| update::newer_build(u, b)));
+    // A waiting build counts only with its program there (what Install starts). The command line
+    // downloads GitHub's newest past the day-old answer, so a waiting build can be the newer one.
+    let staged = build.as_deref().and_then(|b| update::ready(&p.root).filter(|r| update::newer_build(r, b))).filter(|_| update::staged(p).is_some());
+    let newer = match (cached, staged.clone()) {
+        (Some(c), Some(s)) if update::newer_build(&c, &s) => Some(c),
+        (c, s) => s.or(c),
+    };
     Status {
         state,
-        update_ready: newer.is_some() && update::ready(&p.root) == newer,
+        update_ready: newer.is_some() && staged == newer,
         update: newer,
         version,
         build,
@@ -121,7 +128,9 @@ pub fn ago(then: u64, now: u64) -> String {
 
 /// "2.0.0 · openGym 1.4.6": this app's version, then the openGym version it runs.
 pub fn version_label(s: &Status) -> String {
-    format!("{} · openGym {}", env!("CARGO_PKG_VERSION"), s.version)
+    // The copy whose files are read; run from source (no build.txt), this program's own version.
+    let app = s.build.as_deref().map_or(env!("CARGO_PKG_VERSION"), |b| b.split_once('-').map_or(b, |(v, _)| v));
+    format!("{app} · openGym {}", s.version)
 }
 
 /// A build name ("2.0.1-27", as in build.txt and release tags) as "2.0.1 (build 27)".
@@ -226,6 +235,10 @@ mod tests {
         assert!(!s.update_ready);
         fs::create_dir_all(p.root.join("update")).unwrap();
         fs::write(p.root.join("update").join("ready"), "1.4.6-3\n").unwrap();
+        // The marker alone isn't enough: Install needs the downloaded program, so download again.
+        assert!(!read(&p).update_ready);
+        assert!(crate::update::should_download(Some("1.4.6-3"), false, None, now()));
+        stage_program(&p, "1.4.6-3");
         assert!(read(&p).update_ready);
         assert_eq!(s.phone, None);
         assert_eq!(s.last_backup, None);
@@ -288,11 +301,11 @@ mod tests {
     fn version_label_names_both_versions() {
         let p = temp("version-label");
         let mut s = read(&p);
+        // The installed copy's version, even when another program (a newer download) reads it.
         (s.version, s.build) = ("1.4.5".into(), Some("2.0.0-7".into()));
-        let app = env!("CARGO_PKG_VERSION");
-        assert_eq!(version_label(&s), format!("{app} · openGym 1.4.5"));
-        s.build = None; // run from source: no build.txt, same label
-        assert_eq!(version_label(&s), format!("{app} · openGym 1.4.5"));
+        assert_eq!(version_label(&s), "2.0.0 · openGym 1.4.5");
+        s.build = None; // run from source: no build.txt, this program's own version
+        assert_eq!(version_label(&s), format!("{} · openGym 1.4.5", env!("CARGO_PKG_VERSION")));
         assert_eq!(build_label("2.0.1-27"), "2.0.1 (build 27)");
         assert_eq!(build_label("odd"), "odd");
         fs::remove_dir_all(&p.root).unwrap();
@@ -325,6 +338,34 @@ mod tests {
         fs::remove_dir_all(&p.root).unwrap();
     }
 
+    /// A downloaded build's program, where Install looks for it.
+    fn stage_program(p: &Paths, build: &str) {
+        let q = Paths { resources: crate::update::staged_resources(&p.root.join("update").join(build), crate::update::target()), ..p.clone() };
+        let exe = q.exe("opengym-server");
+        fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        fs::write(exe, "bin").unwrap();
+    }
+
+    #[test]
+    fn staged_build_newer_than_the_cached_check_is_ready() {
+        // `opengym-server update` downloads GitHub's newest, past the icon's day-old answer.
+        let p = temp("status-cli-staged");
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::write(p.resources.join("build.txt"), "2.0.0-27\n").unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n2.0.1-30\n", now())).unwrap();
+        fs::create_dir_all(p.root.join("update")).unwrap();
+        fs::write(p.root.join("update").join("ready"), "2.0.2-33\n").unwrap();
+        stage_program(&p, "2.0.2-33");
+        let s = read(&p);
+        assert_eq!((s.update.as_deref(), s.update_ready), (Some("2.0.2-33"), true));
+        assert!(!crate::update::should_download(s.update.as_deref(), s.update_ready, None, now()), "not downloaded again");
+        // A waiting build older than ours is no update.
+        fs::write(p.resources.join("build.txt"), "2.0.3-40\n").unwrap();
+        fs::write(p.root.join(".release-check"), format!("{}\n2.0.3-40\n", now())).unwrap();
+        assert_eq!(read(&p).update, None);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
     #[test]
     fn newer_release_replaces_staged() {
         let p = temp("status-restage");
@@ -332,6 +373,7 @@ mod tests {
         fs::create_dir_all(&p.resources).unwrap();
         fs::write(p.resources.join("build.txt"), "1.4.6-14\n").unwrap();
         fs::write(p.root.join("update").join("ready"), "1.4.7-15\n").unwrap();
+        stage_program(&p, "1.4.7-15");
         fs::write(p.root.join(".release-check"), format!("{}\n1.4.7-16\n", now())).unwrap();
         let s = read(&p);
         assert_eq!((s.update.as_deref(), s.update_ready), (Some("1.4.7-16"), false));

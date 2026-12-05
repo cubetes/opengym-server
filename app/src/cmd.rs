@@ -76,6 +76,10 @@ pub fn spawn_detached(program: &Path, args: &[&str], log: &Path) -> io::Result<u
     let out = OpenOptions::new().create(true).append(true).open(log)?;
     let mut c = Command::new(program);
     c.args(args).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
+    // Never in the app's folder: Windows can't replace a folder a program has as its current one.
+    if let Some(dir) = log.parent() {
+        c.current_dir(dir);
+    }
     // Its own process group, so kill_tree reaches its children too.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(&mut c, 0);

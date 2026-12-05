@@ -34,6 +34,13 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// The Mac app a server login item starts (where set-up found it), from the item's plist.
+pub fn bundle_from_plist(plist: &str) -> Option<std::path::PathBuf> {
+    let unxml = |s: &str| s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+    let exe = plist.split("<string>").filter_map(|s| s.split_once("</string>")).map(|(v, _)| unxml(v)).find(|v| v.ends_with(".app/Contents/MacOS/opengym-server"))?;
+    Path::new(&exe).ancestors().nth(3).map(Path::to_path_buf)
+}
+
 pub fn launchd_plist(label: &str, args: &[&str], keep_alive: bool) -> String {
     let args: String = args.iter().map(|a| format!("\t\t<string>{}</string>\n", xml(a))).collect();
     let keep = if keep_alive { "\t<key>KeepAlive</key>\n\t<true/>\n" } else { "" };
@@ -354,6 +361,17 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_app_found_from_its_login_item() {
+        let at = |exe: &str| bundle_from_plist(&launchd_plist(LABEL, &[exe, "run"], true));
+        assert_eq!(at("/Applications/openGym Server.app/Contents/MacOS/opengym-server"), Some(PathBuf::from("/Applications/openGym Server.app")));
+        // Wherever set-up found it: ~/Applications, or a copy Finder renamed.
+        assert_eq!(at("/Users/u/Applications/openGym Server 2.app/Contents/MacOS/opengym-server"), Some(PathBuf::from("/Users/u/Applications/openGym Server 2.app")));
+        assert_eq!(at("/Users/u/Apps & <Tools>/openGym Server.app/Contents/MacOS/opengym-server"), Some(PathBuf::from("/Users/u/Apps & <Tools>/openGym Server.app")));
+        assert_eq!(at("/opt/opengym-server"), None);
+        assert_eq!(bundle_from_plist("not a plist"), None);
+    }
     #[cfg(unix)]
     use crate::paths::temp;
     #[cfg(unix)]
