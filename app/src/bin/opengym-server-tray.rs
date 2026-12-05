@@ -88,9 +88,15 @@ fn look() -> Look {
     use windows_sys::Win32::Graphics::Gdi::{COLOR_WINDOW, GetSysColor};
     use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON, SPI_GETHIGHCONTRAST, SystemParametersInfoW};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, GetSystemMetrics, SM_CXSMICON, SPI_GETHIGHCONTRAST, SystemParametersInfoW};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (px, times) = opengym_server::tray_art::windows_size(unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16) as u32);
+    // The taskbar's own scale, which follows its screen as it changes; the process's (fixed at
+    // start) if the taskbar can't be found.
+    let bar = unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), std::ptr::null()) };
+    let dpi = if bar.is_null() { 0 } else { unsafe { GetDpiForWindow(bar) } };
+    let small = if dpi == 0 { unsafe { GetSystemMetrics(SM_CXSMICON) } } else { unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) } };
+    let (px, times) = opengym_server::tray_art::windows_size(small.max(16) as u32);
     let mut hc = HIGHCONTRASTW { cbSize: size_of::<HIGHCONTRASTW>() as u32, dwFlags: 0, lpszDefaultScheme: std::ptr::null_mut() };
     let high = unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, hc.cbSize, (&raw mut hc).cast(), 0) } != 0 && hc.dwFlags & HCF_HIGHCONTRASTON != 0;
     let light = if high {
@@ -110,18 +116,22 @@ fn look() -> Look {
 #[cfg(target_os = "linux")]
 fn look() -> Look {
     use opengym_server::tray_art;
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     let (scheme, contrast) = tray_art::portal_appearance();
     let high = contrast == Some(1);
     // GNOME draws tray icons at 16 px, KDE at 22: each gets its art doubled, which they shrink 2:1.
-    if !std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.to_uppercase().contains("KDE")) {
-        // GNOME's top bar is dark unless the light style is chosen (portal color-scheme 2).
-        return (if scheme == Some(2) { "linux-light" } else { "linux-dark" }, 32, 1, high);
+    if !desktop.to_uppercase().contains("KDE") {
+        let shell = if desktop.to_uppercase().contains("GNOME") { tray_art::gnome_shell_major() } else { None };
+        return (if tray_art::gnome_bar_light(&desktop, shell, scheme) { "linux-light" } else { "linux-dark" }, 32, 1, high);
     }
-    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
-    let read = |name: &str| config.as_ref().and_then(|c| fs::read_to_string(c.join(name)).ok());
-    // The panel follows the Plasma style when it is forced dark or light (Breeze Twilight: a dark
-    // panel with light apps), else the colour scheme; none written yet is Plasma's default, light.
-    let dark = read("plasmarc").and_then(|t| tray_art::plasma_style_dark(&t)).or_else(|| read("kdeglobals").and_then(|t| tray_art::kde_dark(&t))).unwrap_or(false);
+    // KDE's settings come in layers: the user's, kdedefaults (the chosen global theme's), then the
+    // system's (XDG_CONFIG_DIRS, else /etc/xdg).
+    let home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
+    let system = std::env::var("XDG_CONFIG_DIRS").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "/etc/xdg".into());
+    let mut layers: Vec<PathBuf> = home.map(|h| vec![h.clone(), h.join("kdedefaults")]).unwrap_or_default();
+    layers.extend(system.split(':').filter(|d| d.starts_with('/')).map(PathBuf::from));
+    let read = |name: &str| layers.iter().filter_map(|d| fs::read_to_string(d.join(name)).ok()).collect::<Vec<_>>();
+    let dark = tray_art::kde_panel_dark(&read("plasmarc"), &read("kdeglobals"), scheme);
     (if dark { "linux-dark" } else { "linux-light" }, 44, 1, high)
 }
 
@@ -130,7 +140,11 @@ fn tray_icon((set, px, times, high): Look, state: Option<State>, update: bool) -
     if high {
         opengym_server::tray_art::full_ink(&mut rgba);
     }
-    let (rgba, n) = if times == 2 { (opengym_server::tray_art::double(&rgba, px), px * 2) } else { (rgba, px) };
+    let mut n = px;
+    while n < px * times {
+        rgba = opengym_server::tray_art::double(&rgba, n);
+        n *= 2;
+    }
     // The Mac art is @2x (44 px for the 22 pt menu bar); the scale is ignored elsewhere.
     Icon::from_rgba_with_scale(rgba, n, n, if cfg!(target_os = "macos") { 2.0 } else { 1.0 }).expect("icon")
 }

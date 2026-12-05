@@ -24,6 +24,14 @@ GRIDS = {
     ("win", 16): dict(cols=[2, 1, 2, 6, 2, 1, 2], x0=0, h=(10, 6, 2), y=dict(plain=3, badge=0),
                       badge=dict(d=9, at=(7, 7), moat=1, bang=[(4, 2, 1, 3), (4, 6, 1, 1)], stop=[(2, 4, 5, 1)]),
                       dot=dict(d=5, at=(11, 0), moat=1)),
+    # 18 and 28 are only shipped doubled or quadrupled (36, 56, 72 px: 225 %, 350 %, 450 %), and 28 as
+    # itself at 175 %.
+    ("win", 18): dict(cols=[2, 1, 2, 8, 2, 1, 2], x0=0, h=(10, 6, 2), y=dict(plain=4, badge=1),
+                      badge=dict(d=9, at=(9, 9), moat=1, bang=[(4, 2, 1, 3), (4, 6, 1, 1)], stop=[(2, 4, 5, 1)]),
+                      dot=dict(d=5, at=(13, 0), moat=1)),
+    ("win", 28): dict(cols=[4, 1, 4, 10, 4, 1, 4], x0=0, h=(18, 10, 4), y=dict(plain=5, badge=5),
+                      badge=dict(d=12, at=(16, 16), moat=1, bang=[(5, 2, 2, 5), (5, 8, 2, 2)], stop=[(2, 5, 8, 2)]),
+                      dot=dict(d=8, at=(20, 0), moat=1)),
     ("win", 20): dict(cols=[2, 1, 3, 8, 3, 1, 2], x0=0, h=(12, 8, 2), y=dict(plain=4, badge=3),
                       badge=dict(d=9, at=(11, 11), moat=1, bang=[(4, 2, 1, 3), (4, 6, 1, 1)], stop=[(2, 4, 5, 1)]),
                       dot=dict(d=6, at=(14, 0), moat=1)),
@@ -62,7 +70,7 @@ BARS = {
 }
 # What ships: (set, grid px, shipped px). Linux ships its 1x grids doubled pixel for pixel, so
 # a 2:1 downscale (GNOME at 16, KDE at 22) gives back the hand-tuned 1x art exactly.
-SHIP = [("macos", 44, 44)] + [(f"windows-{t}", px, px) for t in ("light", "dark") for px in (16, 20, 24, 32)] \
+SHIP = [("macos", 44, 44)] + [(f"windows-{t}", px, px) for t in ("light", "dark") for px in (16, 18, 20, 24, 28, 32)] \
     + [(f"linux-{t}", px, px * 2) for t in ("light", "dark") for px in (16, 22)]
 
 

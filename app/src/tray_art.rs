@@ -25,9 +25,9 @@ macro_rules! strips {
         }
     };
 }
-// All 13 ship everywhere (about 7 KB): each system picks its own at run time.
-strips!("macos" 44, "windows-light" 16, "windows-light" 20, "windows-light" 24, "windows-light" 32,
-    "windows-dark" 16, "windows-dark" 20, "windows-dark" 24, "windows-dark" 32,
+// All 17 ship everywhere (about 9 KB): each system picks its own at run time.
+strips!("macos" 44, "windows-light" 16, "windows-light" 18, "windows-light" 20, "windows-light" 24, "windows-light" 28, "windows-light" 32,
+    "windows-dark" 16, "windows-dark" 18, "windows-dark" 20, "windows-dark" 24, "windows-dark" 28, "windows-dark" 32,
     "linux-light" 32, "linux-light" 44, "linux-dark" 32, "linux-dark" 44);
 
 /// One icon as RGBA, `px` × `px`. None for a set or size that isn't shipped.
@@ -44,11 +44,11 @@ pub fn icon(set: &str, px: u32, state: Option<State>, update: bool) -> Option<Ve
 
 /// Windows: which shipped size to use for its small-icon size, and how many times to blow it up.
 pub fn windows_size(small: u32) -> (u32, u32) {
-    // The next size up that we have (Windows shrinks it); 40/48/64 are 20/24/32 doubled.
-    match [16, 20, 24, 32, 40, 48, 64].into_iter().find(|&p| p >= small).unwrap_or(64) {
-        p @ (40 | 48 | 64) => (p / 2, 2),
-        p => (p, 1),
-    }
+    // Windows' scales (100-500 %) give these sizes, each a shipped one times 1, 2 or 4; anything
+    // else gets the next one up, which Windows shrinks.
+    const FITS: [(u32, u32, u32); 12] =
+        [(16, 16, 1), (20, 20, 1), (24, 24, 1), (28, 28, 1), (32, 32, 1), (36, 18, 2), (40, 20, 2), (48, 24, 2), (56, 28, 2), (64, 32, 2), (72, 18, 4), (80, 20, 4)];
+    FITS.into_iter().find(|&(s, _, _)| s >= small).map_or((20, 4), |(_, px, times)| (px, times))
 }
 
 /// Nearest-neighbour 2x: pixel art stays sharp.
@@ -70,6 +70,37 @@ pub fn kde_dark(kdeglobals: &str) -> Option<bool> {
     Some(0.299 * r + 0.587 * g + 0.114 * b < 128.0)
 }
 
+/// GNOME: whether the top bar is light. GNOME 46+ follows the light style (portal color-scheme 2);
+/// Classic's bar is light unless the dark style is chosen. Other desktops: dark (their default).
+pub fn gnome_bar_light(desktop: &str, shell: Option<u32>, scheme: Option<u32>) -> bool {
+    let d = desktop.to_uppercase();
+    let follows = shell.is_some_and(|v| v >= 46); // the shell's light style, since GNOME 46
+    if d.contains("GNOME-CLASSIC") {
+        !(follows && scheme == Some(1))
+    } else {
+        d.split(':').any(|x| x == "GNOME") && follows && scheme == Some(2)
+    }
+}
+
+/// "46.2" → 46.
+pub fn shell_major(version: &str) -> Option<u32> {
+    version.split('.').next()?.trim().parse().ok()
+}
+
+/// KDE: whether the panel is dark, from its settings files, most important first (the user's,
+/// then kdedefaults, then the system's), else the portal's answer, else Plasma's default: light.
+pub fn kde_panel_dark(plasmarcs: &[String], kdeglobals: &[String], scheme: Option<u32>) -> bool {
+    // The first layer that names a setting decides it ("default" there follows the colours).
+    let style = plasmarcs.iter().find(|t| ini_value(t, "Theme", "name").is_some()).and_then(|t| plasma_style_dark(t));
+    let colours = || kdeglobals.iter().find(|t| ini_value(t, "Colors:Window", "BackgroundNormal").is_some()).and_then(|t| kde_dark(t));
+    let portal = || match scheme {
+        Some(1) => Some(true),
+        Some(2) => Some(false),
+        _ => None,
+    };
+    style.or_else(colours).or_else(portal).unwrap_or(false)
+}
+
 /// KDE: whether the Plasma style (the panel) is dark; None when it follows the colour scheme.
 pub fn plasma_style_dark(plasmarc: &str) -> Option<bool> {
     match ini_value(plasmarc, "Theme", "name")? {
@@ -89,19 +120,38 @@ fn ini_value<'a>(text: &'a str, section: &str, key: &str) -> Option<&'a str> {
 /// What the Linux settings portal answered for a u32 key, under its variant wrappers.
 #[cfg(target_os = "linux")]
 pub fn portal_u32(v: &gio::glib::Variant) -> Option<u32> {
+    innermost(v)
+}
+
+/// A D-Bus answer's value under its wrappers: (v), (v) holding v, and so on.
+#[cfg(target_os = "linux")]
+fn innermost<T: gio::glib::FromVariant>(v: &gio::glib::Variant) -> Option<T> {
     let mut v = v.clone();
-    // A few layers at most: (v), (v) holding v, and the boxing each call adds. 8 is plenty.
+    // A few layers at most; 8 is plenty.
     for _ in 0..8 {
-        if let Some(n) = v.get::<u32>() {
-            return Some(n);
+        if let Some(x) = v.get::<T>() {
+            return Some(x);
         }
         v = v.as_variant().or_else(|| (v.is_container() && v.n_children() > 0).then(|| v.child_value(0)))?;
     }
-    v.get::<u32>()
+    v.get::<T>()
+}
+
+/// GNOME Shell's major version, from the shell itself. None: not GNOME, or no answer.
+#[cfg(target_os = "linux")]
+pub fn gnome_shell_major() -> Option<u32> {
+    use gio::prelude::*;
+    let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE).ok()?;
+    let args = ("org.gnome.Shell", "ShellVersion").to_variant();
+    let v = bus
+        .call_sync(Some("org.gnome.Shell"), "/org/gnome/Shell", "org.freedesktop.DBus.Properties", "Get", Some(&args), None, gio::DBusCallFlags::NONE, 500, gio::Cancellable::NONE)
+        .ok()?;
+    shell_major(&innermost::<String>(&v)?)
 }
 
 /// The Linux desktop's style and contrast from the settings portal (GNOME, KDE and others):
 /// color-scheme 0 none / 1 dark / 2 light, contrast 0 normal / 1 high. None: not answered.
+/// The style describes apps; whether it reaches the panel is `gnome_bar_light`'s call.
 #[cfg(target_os = "linux")]
 pub fn portal_appearance() -> (Option<u32>, Option<u32>) {
     use gio::prelude::*;
@@ -123,10 +173,10 @@ pub fn portal_appearance() -> (Option<u32>, Option<u32>) {
 mod tests {
     use super::*;
 
-    const SHIPPED: [(&str, u32); 13] = [
+    const SHIPPED: [(&str, u32); 17] = [
         ("macos", 44),
-        ("windows-light", 16), ("windows-light", 20), ("windows-light", 24), ("windows-light", 32),
-        ("windows-dark", 16), ("windows-dark", 20), ("windows-dark", 24), ("windows-dark", 32),
+        ("windows-light", 16), ("windows-light", 18), ("windows-light", 20), ("windows-light", 24), ("windows-light", 28), ("windows-light", 32),
+        ("windows-dark", 16), ("windows-dark", 18), ("windows-dark", 20), ("windows-dark", 24), ("windows-dark", 28), ("windows-dark", 32),
         ("linux-light", 32), ("linux-light", 44), ("linux-dark", 32), ("linux-dark", 44),
     ];
     const ALL: [Option<State>; 4] = [None, Some(State::Up), Some(State::Partial), Some(State::Down)];
@@ -157,7 +207,7 @@ mod tests {
             let distinct: std::collections::HashSet<_> = seen.iter().collect();
             assert_eq!(distinct.len(), if set == "macos" { 8 } else { 6 }, "{set}-{px}");
         }
-        assert!(icon("windows-light", 18, Some(State::Up), false).is_none());
+        assert!(icon("windows-light", 17, Some(State::Up), false).is_none());
         assert!(icon("beos", 16, Some(State::Up), false).is_none());
     }
 
@@ -175,8 +225,53 @@ mod tests {
 
     #[test]
     fn windows_sizes() {
-        let got: Vec<_> = [16, 20, 24, 28, 32, 36, 40, 48, 64, 80].map(windows_size).into();
-        assert_eq!(got, [(16, 1), (20, 1), (24, 1), (32, 1), (32, 1), (20, 2), (20, 2), (24, 2), (32, 2), (32, 2)]);
+        // Every Windows scale, 100 % to 500 %: a shipped size, or one blown up 2 or 4 times.
+        let scales = [16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80];
+        let got: Vec<_> = scales.map(windows_size).into();
+        assert_eq!(got, [(16, 1), (20, 1), (24, 1), (28, 1), (32, 1), (18, 2), (20, 2), (24, 2), (28, 2), (32, 2), (18, 4), (20, 4)]);
+        for (s, (px, times)) in scales.into_iter().zip(got) {
+            assert_eq!(px * times, s, "{s} px is exact");
+            assert!(icon("windows-light", px, Some(State::Up), false).is_some(), "{px} px ships");
+        }
+        assert_eq!(windows_size(30), (32, 1), "anything else: the next size up");
+        assert_eq!(windows_size(200), (20, 4));
+    }
+
+    #[test]
+    fn gnome_top_bar() {
+        // GNOME 46+ turns its top bar light with the light style (portal color-scheme 2).
+        assert!(gnome_bar_light("GNOME", Some(46), Some(2)));
+        assert!(gnome_bar_light("ubuntu:GNOME", Some(48), Some(2)));
+        assert!(!gnome_bar_light("GNOME", Some(48), Some(0)), "default style: dark bar");
+        assert!(!gnome_bar_light("GNOME", Some(48), Some(1)));
+        assert!(!gnome_bar_light("GNOME", Some(45), Some(2)), "before 46 the bar stays dark");
+        assert!(!gnome_bar_light("GNOME", None, Some(2)), "unknown version: dark");
+        // GNOME Classic's bar is light unless the dark style is chosen (46+).
+        assert!(gnome_bar_light("GNOME-Classic:GNOME", Some(42), None));
+        assert!(gnome_bar_light("GNOME-Classic:GNOME", Some(48), Some(0)));
+        assert!(!gnome_bar_light("GNOME-Classic:GNOME", Some(48), Some(1)));
+        // Other desktops: their panels are dark by default and the portal speaks for apps only.
+        assert!(!gnome_bar_light("XFCE", Some(48), Some(2)));
+        assert_eq!(shell_major("46.2"), Some(46));
+        assert_eq!(shell_major("49.beta"), Some(49));
+        assert_eq!(shell_major("x"), None);
+    }
+
+    #[test]
+    fn kde_layers() {
+        let dark_style = "[Theme]\nname=breeze-dark\n".to_string();
+        let light_colours = "[Colors:Window]\nBackgroundNormal=239,240,241\n".to_string();
+        let dark_colours = "[Colors:Window]\nBackgroundNormal=32,35,38\n".to_string();
+        // A distro default (kdedefaults or /etc/xdg) counts when the user's file doesn't say.
+        assert!(kde_panel_dark(&["[General]\n".into(), dark_style.clone()], &[], None));
+        assert!(kde_panel_dark(&[], &[String::new(), dark_colours.clone()], None));
+        // The first layer that names it wins: the user's "default" follows the colours, not /etc/xdg's dark.
+        assert!(!kde_panel_dark(&["[Theme]\nname=default\n".into(), dark_style.clone()], std::slice::from_ref(&light_colours), None));
+        assert!(!kde_panel_dark(&[], &[light_colours, dark_colours], None));
+        // Nothing written anywhere: the portal's answer, else Plasma's default (light).
+        assert!(kde_panel_dark(&[], &[], Some(1)));
+        assert!(!kde_panel_dark(&[], &[], Some(2)));
+        assert!(!kde_panel_dark(&[], &[], None));
     }
 
     #[test]
@@ -211,6 +306,7 @@ mod tests {
         assert_eq!(portal_u32(&(v(2),).to_variant()), Some(2), "ReadOne: (v)");
         assert_eq!(portal_u32(&(Variant::from_variant(&v(1)),).to_variant()), Some(1), "Read: (v) holding v");
         assert_eq!(portal_u32(&("dark",).to_variant()), None);
+        assert_eq!(innermost::<String>(&(Variant::from_variant(&"48.2".to_variant()),).to_variant()).as_deref(), Some("48.2"));
     }
 
     #[test]
