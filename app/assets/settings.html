@@ -4,10 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>openGym Server Settings</title>
-<!-- The settings window. The tray calls render({values, address}) with what openGym uses now, saved(result)
-     after a save, and requestClose() for the window's close button. The page answers through
-     window.ipc.postMessage: ready, size:<px>, save:<changes as JSON>, admin, file, close.
-     The tray checks every value again before it writes (settings.rs FORM). -->
+<!-- The settings window. The tray calls render({values, address, nutrition}) with what openGym and
+     openNutrition use now, saved(result) after a save, and requestClose() for the close button.
+     The page answers through window.ipc.postMessage: ready, size:<px>, save:<JSON>, admin, file,
+     file-nutrition, close. The tray checks every value again before writing (settings.rs). -->
 <style>
 :root {
   color-scheme: light dark;
@@ -18,6 +18,8 @@
   --focus: #3f6212; --lime: #a3e635; --on-lime: #0c0e12;
   --on: #3f6212; --off: #8e8e93; --knob: #ffffff;
   --ok: #3f6212; --bad: #b3261e;
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --spring: cubic-bezier(0.22, 1.28, 0.36, 1);
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -37,16 +39,50 @@ body {
   color: var(--fg); -webkit-font-smoothing: antialiased; cursor: default;
 }
 main { display: flex; flex-direction: column; }
+
+/* Segmented tabs (hidden when openNutrition isn't set up). */
+.tab-wrap { padding: 12px 20px 0; }
+.tab-wrap[hidden] { display: none; }
+.seg-tabs {
+  position: relative; display: grid; grid-template-columns: 1fr 1fr; padding: 3px;
+  border-radius: 9px; background: var(--btn); border: .5px solid var(--edge);
+}
+.seg-pill {
+  position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px);
+  border-radius: 7px; background: var(--card); box-shadow: 0 1px 3px rgba(0, 0, 0, .12);
+  transition: transform 240ms var(--spring); pointer-events: none;
+}
+.seg-tabs[data-tab=nutrition] .seg-pill { transform: translateX(100%); }
+.seg-btn {
+  position: relative; z-index: 1; height: 28px; border: 0; background: transparent;
+  color: var(--fg2); font: inherit; font-weight: 600; border-radius: 7px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  transition: color 160ms var(--ease-out);
+}
+.seg-btn[aria-selected=true] { color: var(--fg); }
+.seg-btn svg { transition: transform 220ms var(--spring); }
+.seg-btn[aria-selected=true] svg { transform: scale(1.08); }
+.dirty-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: var(--lime); opacity: 0; transform: scale(.6);
+  transition: opacity 160ms var(--ease-out), transform 180ms var(--spring);
+}
+.dirty-dot.show { opacity: 1; transform: scale(1); }
+
 /* No heading: the window's title says Settings. */
-.content { padding: 14px 20px 4px; }
-fieldset { margin: 0; padding: 0; border: 0; min-width: 0; display: flex; flex-direction: column; gap: 14px; }
+.content { padding: 12px 20px 4px; }
+fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.pane { display: none; flex-direction: column; gap: 14px; }
+.pane.active { display: flex; animation: paneIn 200ms var(--ease-out); }
+@keyframes paneIn { from { opacity: 0; filter: blur(2px); transform: translateY(4px); } to { opacity: 1; filter: blur(0); transform: none; } }
+
 section { display: flex; flex-direction: column; gap: 6px; }
 h2 { margin: 0 0 0 12px; font-size: 12px; font-weight: 600; color: var(--fg2); }
 .group { background: var(--card); border: .5px solid var(--edge); border-radius: 10px; }
 .row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; min-height: 40px; }
 .row + .row { border-top: .5px solid var(--line); }
+.row.stack { flex-direction: column; align-items: stretch; gap: 6px; }
 .text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.text label, .text .label { font-weight: 500; }
+.text label, .text .label { font-weight: 500; display: inline-flex; align-items: center; gap: 6px; }
 .help { margin: 0; font-size: 12px; color: var(--fg2); text-wrap: pretty; }
 .error { margin: 0; font-size: 12px; color: var(--bad); font-weight: 500; }
 .error:empty { display: none; }
@@ -54,38 +90,80 @@ h2 { margin: 0 0 0 12px; font-size: 12px; font-weight: 600; color: var(--fg2); }
 /* A switched-off log makes its two details moot: they dim and can't be changed. */
 .row.moot { opacity: .45; }
 
-input[type=text], select {
+input[type=text], input[type=password], select {
   font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--field-edge); border-radius: 6px;
   height: 28px; padding: 0 8px; flex-shrink: 0;
 }
-input[type=text] { width: 180px; }
+input[type=text], input[type=password] { width: 180px; }
 input.days { width: 64px; text-align: right; font-variant-numeric: tabular-nums; }
 .unit { color: var(--fg2); margin-left: -6px; }
 select { padding-right: 4px; }
 input[aria-invalid=true] { border-color: var(--bad); }
 
-/* Switch: the knob's side and the track's colour both say on or off. */
+/* Switch: spring-squish knob on toggle and press. */
 input[type=checkbox] {
   appearance: none; -webkit-appearance: none; margin: 0; flex-shrink: 0; position: relative; cursor: pointer;
-  width: 38px; height: 22px; border-radius: 11px; background: var(--off); transition: background-color 160ms ease;
+  width: 38px; height: 22px; border-radius: 11px; background: var(--off); transition: background-color 160ms var(--ease-out);
 }
 input[type=checkbox]::after {
-  content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%;
-  background: var(--knob); box-shadow: 0 1px 2px rgba(0, 0, 0, .25); transition: transform 160ms ease;
+  content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 11px;
+  background: var(--knob); box-shadow: 0 1px 2px rgba(0, 0, 0, .25);
+  transition: transform 220ms var(--spring), width 140ms var(--ease-out);
 }
+input[type=checkbox]:active::after { width: 22px; }
+input[type=checkbox]:checked:active::after { transform: translateX(12px); }
 input[type=checkbox]:checked { background: var(--on); }
 input[type=checkbox]:checked::after { transform: translateX(16px); }
 input:disabled, select:disabled { cursor: default; }
+
+/* AI Coach spark micro-animation. */
+.coach-spark { color: var(--fg2); transition: color 180ms var(--ease-out), transform 240ms var(--spring); }
+.coach-spark.on { color: var(--ok); transform: scale(1.16) rotate(12deg); }
+
+/* Visual gliding provider pills backed by a native accessible <select>. */
+.prov-wrap { position: relative; }
+.prov-native { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.prov-pills {
+  position: relative; display: grid; grid-template-columns: repeat(4, 1fr); padding: 3px;
+  border-radius: 8px; background: var(--btn); border: .5px solid var(--edge);
+}
+.prov-native:focus-visible + .prov-pills { outline: 2px solid var(--focus); outline-offset: 2px; }
+.prov-glider {
+  position: absolute; top: 3px; bottom: 3px; left: 3px; width: calc(25% - 1.5px);
+  border-radius: 6px; background: var(--card); box-shadow: 0 1px 2px rgba(0, 0, 0, .12);
+  transition: transform 220ms var(--spring); pointer-events: none;
+}
+.prov-pills[data-idx="1"] .prov-glider { transform: translateX(100%); }
+.prov-pills[data-idx="2"] .prov-glider { transform: translateX(200%); }
+.prov-pills[data-idx="3"] .prov-glider { transform: translateX(300%); }
+.prov-btn {
+  position: relative; z-index: 1; height: 24px; border: 0; background: transparent;
+  font: inherit; font-size: 12px; font-weight: 600; color: var(--fg2); border-radius: 6px;
+  transition: color 150ms var(--ease-out);
+}
+.prov-btn[aria-pressed=true] { color: var(--fg); }
+
+/* Smooth accordion reveal for the chosen Photo AI provider's fields. */
+.reveal {
+  display: grid; grid-template-rows: 0fr; opacity: 0;
+  transition: grid-template-rows 220ms var(--ease-out), opacity 180ms var(--ease-out);
+}
+.reveal.open { grid-template-rows: 1fr; opacity: 1; }
+.reveal-inner { overflow: hidden; }
+.prov-fields[hidden] { display: none; }
+.prov-fields .row:first-child { border-top: .5px solid var(--line); }
 
 button { font: inherit; color: var(--fg); border: 0; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 6px; }
 .main { height: 30px; padding: 0 14px; border-radius: 8px; background: var(--lime); color: var(--on-lime); border: 1px solid var(--main-edge); font-weight: 700; }
 .second, .small { height: 30px; padding: 0 12px; border-radius: 8px; background: var(--btn); font-weight: 600; }
 .small { height: 26px; padding: 0 10px; font-size: 12px; flex-shrink: 0; }
 .quiet { height: 30px; padding: 0 6px; background: transparent; color: var(--fg2); border-radius: 6px; }
-.quiet:hover { color: var(--fg); }
-.main, .second, .small { transition: transform 120ms ease, background-color 120ms ease, filter 120ms ease, opacity 120ms ease; }
-.second:hover, .small:hover { background: var(--btn-hover); }
-.main:hover { filter: brightness(1.04); }
+.main, .second, .small { transition: transform 120ms var(--ease-out), background-color 140ms var(--ease-out), filter 140ms var(--ease-out), opacity 140ms var(--ease-out); }
+@media (hover: hover) and (pointer: fine) {
+  .quiet:hover { color: var(--fg); }
+  .second:hover, .small:hover { background: var(--btn-hover); }
+  .main:hover { filter: brightness(1.04); }
+}
 .main:active, .second:active, .small:active { transform: scale(.97); transition-duration: 80ms; }
 button:disabled { cursor: default; opacity: .4; transform: none; filter: none; }
 
@@ -102,140 +180,313 @@ footer {
 .bar p { margin: 0; flex: 1; color: var(--fg2); }
 .confirm, .discard { display: none; }
 html.confirming .choose, html.discarding .choose { display: none; }
-html.confirming .confirm, html.discarding .discard { display: flex; animation: swap 160ms ease-out; }
+html.confirming .confirm, html.discarding .discard { display: flex; animation: swap 160ms var(--ease-out); }
 @keyframes swap { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 #status { margin: 0; display: flex; align-items: center; gap: 6px; font-weight: 500; min-height: 18px; }
 #status:empty { display: none; }
 #status.ok { color: var(--ok); }
 #status.bad { color: var(--bad); }
 #status.busy { color: var(--fg2); }
-/* Saving: a short arc turns until openGym answers again (an indicator, not a move that ends). */
+/* Saving: a short arc turns until the server answers again (an indicator, not a move that ends). */
 .spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 700ms linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
 @media (prefers-reduced-motion: reduce) {
-  html.confirming .confirm, html.discarding .discard { animation: fade 120ms ease-out; }
+  html.confirming .confirm, html.discarding .discard, .pane.active { animation: fade 120ms ease-out; filter: none; }
   @keyframes fade { from { opacity: 0; } }
-  input[type=checkbox], input[type=checkbox]::after, .main, .second, .small { transition-duration: 0ms; }
-  .main:active, .second:active, .small:active { transform: none; }
+  input[type=checkbox], input[type=checkbox]::after, .seg-pill, .seg-btn svg, .prov-glider, .reveal, .coach-spark, .main, .second, .small { transition-duration: 0ms; }
+  .seg-btn[aria-selected=true] svg, .coach-spark.on, .main:active, .second:active, .small:active { transform: none; }
   .spinner { animation: none; border-right-color: currentColor; opacity: .5; }
 }
 </style>
 </head>
 <body>
 <main id="page">
+  <div class="tab-wrap" id="tab-wrap" hidden>
+    <div class="seg-tabs" id="seg-tabs" data-tab="gym" role="tablist" aria-label="App settings">
+      <div class="seg-pill" aria-hidden="true"></div>
+      <button type="button" class="seg-btn" id="tab-gym" data-tab="gym" role="tab" aria-selected="true" aria-controls="pane-gym">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 7v10M18 7v10M3 9v6M21 9v6M6 12h12"/></svg>
+        openGym
+        <span class="dirty-dot" id="dirty-gym" aria-hidden="true"></span>
+      </button>
+      <button type="button" class="seg-btn" id="tab-nutrition" data-tab="nutrition" role="tab" aria-selected="false" aria-controls="pane-nutrition">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8c-2.5-2-7-1.5-7 3.5S8 21 10 21c1 0 1.3-.5 2-.5s1 .5 2 .5c2 0 5-4.5 5-9.5S14.5 6 12 8zM12 8c0-2.5 1.2-4 3-5"/></svg>
+        openNutrition
+        <span class="dirty-dot" id="dirty-nutrition" aria-hidden="true"></span>
+      </button>
+    </div>
+  </div>
+
   <form class="content" id="form" novalidate autocomplete="off">
     <fieldset id="fields">
-      <section aria-labelledby="h-server">
-        <h2 id="h-server">Server</h2>
-        <div class="group">
-          <div class="row">
-            <div class="text">
-              <label for="RP_NAME">Name</label>
-              <p class="help" id="RP_NAME-help">Shown when someone saves a passkey.</p>
-              <p class="error" id="RP_NAME-error"></p>
+      <div class="pane active" id="pane-gym" role="tabpanel" aria-labelledby="tab-gym">
+        <section aria-labelledby="h-server">
+          <h2 id="h-server">Server</h2>
+          <div class="group">
+            <div class="row">
+              <div class="text">
+                <label for="RP_NAME">Name</label>
+                <p class="help" id="RP_NAME-help">Shown when someone saves a passkey.</p>
+                <p class="error" id="RP_NAME-error"></p>
+              </div>
+              <input type="text" id="RP_NAME" maxlength="40" spellcheck="false" aria-describedby="RP_NAME-help RP_NAME-error">
             </div>
-            <input type="text" id="RP_NAME" maxlength="40" spellcheck="false" aria-describedby="RP_NAME-help RP_NAME-error">
-          </div>
-          <div class="row">
-            <div class="text">
-              <span class="label">Address</span>
-              <p class="help">Set by phone access. Passkeys are tied to it.</p>
+            <div class="row">
+              <div class="text">
+                <span class="label">Address</span>
+                <p class="help">Set by phone access. Passkeys are tied to it.</p>
+              </div>
+              <span class="value" id="address"></span>
             </div>
-            <span class="value" id="address"></span>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section aria-labelledby="h-accounts">
-        <h2 id="h-accounts">Accounts</h2>
-        <div class="group">
-          <div class="row">
-            <div class="text">
-              <label for="INVITE_ONLY">Invite code to join</label>
-              <p class="help" id="INVITE_ONLY-help">New accounts need a code. Make codes in the admin dashboard.</p>
+        <section aria-labelledby="h-accounts">
+          <h2 id="h-accounts">Accounts</h2>
+          <div class="group">
+            <div class="row">
+              <div class="text">
+                <label for="INVITE_ONLY">Invite code to join</label>
+                <p class="help" id="INVITE_ONLY-help">New accounts need a code. Make codes in the admin dashboard.</p>
+              </div>
+              <input type="checkbox" role="switch" id="INVITE_ONLY" aria-describedby="INVITE_ONLY-help">
             </div>
-            <input type="checkbox" role="switch" id="INVITE_ONLY" aria-describedby="INVITE_ONLY-help">
-          </div>
-          <div class="row">
-            <div class="text">
-              <label for="ALLOW_GUEST">Use without an account</label>
-              <p class="help" id="ALLOW_GUEST-help">Offers “Continue without account”. Workouts then stay in that browser.</p>
+            <div class="row">
+              <div class="text">
+                <label for="ALLOW_GUEST">Use without an account</label>
+                <p class="help" id="ALLOW_GUEST-help">Offers “Continue without account”. Workouts then stay in that browser.</p>
+              </div>
+              <input type="checkbox" role="switch" id="ALLOW_GUEST" aria-describedby="ALLOW_GUEST-help">
             </div>
-            <input type="checkbox" role="switch" id="ALLOW_GUEST" aria-describedby="ALLOW_GUEST-help">
-          </div>
-          <div class="row">
-            <div class="text">
-              <label for="PASSWORD_LOGIN">Password sign-in</label>
-              <p class="help" id="PASSWORD_LOGIN-help">Name and password next to passkeys, for accounts that set one.</p>
+            <div class="row">
+              <div class="text">
+                <label for="PASSWORD_LOGIN">Password sign-in</label>
+                <p class="help" id="PASSWORD_LOGIN-help">Name and password next to passkeys, for accounts that set one.</p>
+              </div>
+              <input type="checkbox" role="switch" id="PASSWORD_LOGIN" aria-describedby="PASSWORD_LOGIN-help">
             </div>
-            <input type="checkbox" role="switch" id="PASSWORD_LOGIN" aria-describedby="PASSWORD_LOGIN-help">
-          </div>
-          <div class="row">
-            <div class="text">
-              <label for="SESSION_DAYS">Stay signed in for</label>
-              <p class="help" id="SESSION_DAYS-help">Applies to new sign-ins.</p>
-              <p class="error" id="SESSION_DAYS-error"></p>
+            <div class="row">
+              <div class="text">
+                <label for="SESSION_DAYS">Stay signed in for</label>
+                <p class="help" id="SESSION_DAYS-help">Applies to new sign-ins.</p>
+                <p class="error" id="SESSION_DAYS-error"></p>
+              </div>
+              <input type="text" class="days" id="SESSION_DAYS" inputmode="numeric" maxlength="4" aria-describedby="SESSION_DAYS-help SESSION_DAYS-error">
+              <span class="unit" aria-hidden="true">days</span>
             </div>
-            <input type="text" class="days" id="SESSION_DAYS" inputmode="numeric" maxlength="4" aria-describedby="SESSION_DAYS-help SESSION_DAYS-error">
-            <span class="unit" aria-hidden="true">days</span>
           </div>
-        </div>
-      </section>
+        </section>
 
-      <section aria-labelledby="h-admin">
-        <h2 id="h-admin">Admin</h2>
-        <div class="group">
-          <div class="row">
-            <div class="text">
-              <span class="label">Admin dashboard</span>
-              <p class="help">People, roles, invite codes and the activity log.</p>
+        <section aria-labelledby="h-admin">
+          <h2 id="h-admin">Admin</h2>
+          <div class="group">
+            <div class="row">
+              <div class="text">
+                <span class="label">Admin dashboard</span>
+                <p class="help">People, roles, invite codes, AI Coach setup and the activity log.</p>
+              </div>
+              <button type="button" class="small" data-action="admin">Open</button>
             </div>
-            <button type="button" class="small" data-action="admin">Open</button>
-          </div>
-          <div class="row">
-            <div class="text">
-              <label for="ADMIN_DATA_VIEW">Admins see workouts</label>
-              <p class="help" id="ADMIN_DATA_VIEW-help">Off: admins see counts only. On: each look is recorded and the person can see it.</p>
+            <div class="row">
+              <div class="text">
+                <label for="ADMIN_DATA_VIEW">Admins see workouts</label>
+                <p class="help" id="ADMIN_DATA_VIEW-help">Off: admins see counts only. On: each look is recorded and the person can see it.</p>
+              </div>
+              <input type="checkbox" role="switch" id="ADMIN_DATA_VIEW" aria-describedby="ADMIN_DATA_VIEW-help">
             </div>
-            <input type="checkbox" role="switch" id="ADMIN_DATA_VIEW" aria-describedby="ADMIN_DATA_VIEW-help">
-          </div>
-          <div class="row">
-            <div class="text">
-              <label for="AUDIT_LOG">Activity log</label>
-              <p class="help" id="AUDIT_LOG-help">Records sign-ins and admin actions.</p>
+            <div class="row">
+              <div class="text">
+                <label for="COACH_DISABLED">Allow AI Coach <svg id="coach-spark" class="coach-spark" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.2L19 10l-5.1 1.8L12 17l-1.9-5.2L5 10l5.1-1.8z"/></svg></label>
+                <p class="help" id="COACH_DISABLED-help">Let admins set up and turn on the AI Coach in the admin dashboard. Off blocks it everywhere.</p>
+              </div>
+              <input type="checkbox" role="switch" id="COACH_DISABLED" aria-describedby="COACH_DISABLED-help">
             </div>
-            <input type="checkbox" role="switch" id="AUDIT_LOG" aria-describedby="AUDIT_LOG-help">
-          </div>
-          <div class="row" data-needs="AUDIT_LOG">
-            <div class="text">
-              <label for="AUDIT_DAYS">Keep the log for</label>
-              <p class="help" id="AUDIT_DAYS-help">0 keeps events until the log is full.</p>
-              <p class="error" id="AUDIT_DAYS-error"></p>
+            <div class="row">
+              <div class="text">
+                <label for="AUDIT_LOG">Activity log</label>
+                <p class="help" id="AUDIT_LOG-help">Records sign-ins and admin actions.</p>
+              </div>
+              <input type="checkbox" role="switch" id="AUDIT_LOG" aria-describedby="AUDIT_LOG-help">
             </div>
-            <input type="text" class="days" id="AUDIT_DAYS" inputmode="numeric" maxlength="4" aria-describedby="AUDIT_DAYS-help AUDIT_DAYS-error">
-            <span class="unit" aria-hidden="true">days</span>
-          </div>
-          <div class="row" data-needs="AUDIT_LOG">
-            <div class="text">
-              <label for="AUDIT_IP">Record where people sign in from</label>
-              <p class="help" id="AUDIT_IP-help">A full address can identify someone.</p>
+            <div class="row" data-needs="AUDIT_LOG">
+              <div class="text">
+                <label for="AUDIT_DAYS">Keep the log for</label>
+                <p class="help" id="AUDIT_DAYS-help">0 keeps events until the log is full.</p>
+                <p class="error" id="AUDIT_DAYS-error"></p>
+              </div>
+              <input type="text" class="days" id="AUDIT_DAYS" inputmode="numeric" maxlength="4" aria-describedby="AUDIT_DAYS-help AUDIT_DAYS-error">
+              <span class="unit" aria-hidden="true">days</span>
             </div>
-            <select id="AUDIT_IP" aria-describedby="AUDIT_IP-help">
-              <option value="off">No</option>
-              <option value="net">Network only</option>
-              <option value="full">Full address</option>
-            </select>
+            <div class="row" data-needs="AUDIT_LOG">
+              <div class="text">
+                <label for="AUDIT_IP">Record where people sign in from</label>
+                <p class="help" id="AUDIT_IP-help">A full address can identify someone.</p>
+              </div>
+              <select id="AUDIT_IP" aria-describedby="AUDIT_IP-help">
+                <option value="off">No</option>
+                <option value="net">Network only</option>
+                <option value="full">Full address</option>
+              </select>
+            </div>
           </div>
-        </div>
-      </section>
+        </section>
+      </div>
+
+      <div class="pane" id="pane-nutrition" role="tabpanel" aria-labelledby="tab-nutrition">
+        <section aria-labelledby="h-nut-access">
+          <h2 id="h-nut-access">Access &amp; Food Lookups</h2>
+          <div class="group">
+            <div class="row">
+              <div class="text">
+                <span class="label">Address</span>
+                <p class="help">Set by phone access. Passkeys are tied to it.</p>
+              </div>
+              <span class="value" id="nut-address"></span>
+            </div>
+            <div class="row">
+              <div class="text">
+                <label for="REGISTRATION_OPEN">Open sign-up</label>
+                <p class="help" id="REGISTRATION_OPEN-help">Off: only people with an invite code can join.</p>
+              </div>
+              <input type="checkbox" role="switch" id="REGISTRATION_OPEN" aria-describedby="REGISTRATION_OPEN-help">
+            </div>
+            <div class="row">
+              <div class="text">
+                <label for="LOGIN_REQUIRED">Require sign-in</label>
+                <p class="help" id="LOGIN_REQUIRED-help">Turn off only when Tailscale alone guards this server.</p>
+              </div>
+              <input type="checkbox" role="switch" id="LOGIN_REQUIRED" aria-describedby="LOGIN_REQUIRED-help">
+            </div>
+            <div class="row">
+              <div class="text">
+                <label for="NUT_SESSION_DAYS">Stay signed in for</label>
+                <p class="help" id="NUT_SESSION_DAYS-help">Applies to new sign-ins.</p>
+                <p class="error" id="NUT_SESSION_DAYS-error"></p>
+              </div>
+              <input type="text" class="days" id="NUT_SESSION_DAYS" inputmode="numeric" maxlength="4" aria-describedby="NUT_SESSION_DAYS-help NUT_SESSION_DAYS-error">
+              <span class="unit" aria-hidden="true">days</span>
+            </div>
+            <div class="row">
+              <div class="text">
+                <label for="OFF_ENABLED">Open Food Facts lookup</label>
+                <p class="help" id="OFF_ENABLED-help">Online barcode scans and food searches.</p>
+              </div>
+              <input type="checkbox" role="switch" id="OFF_ENABLED" aria-describedby="OFF_ENABLED-help">
+            </div>
+            <div class="row">
+              <div class="text">
+                <label for="DSLD_ENABLED">Supplement label lookup</label>
+                <p class="help" id="DSLD_ENABLED-help">Searches the NIH supplement database online.</p>
+              </div>
+              <input type="checkbox" role="switch" id="DSLD_ENABLED" aria-describedby="DSLD_ENABLED-help">
+            </div>
+          </div>
+        </section>
+
+        <section aria-labelledby="h-nut-ai">
+          <h2 id="h-nut-ai">Photo AI Analysis</h2>
+          <div class="group">
+            <div class="row stack">
+              <div class="text">
+                <label for="AI_PROVIDER">AI provider</label>
+                <p class="help" id="AI_PROVIDER-help">Analyzes meal photos you send in openNutrition.</p>
+              </div>
+              <div class="prov-wrap">
+                <select id="AI_PROVIDER" class="prov-native" aria-describedby="AI_PROVIDER-help">
+                  <option value="none">Off</option>
+                  <option value="anthropic">Claude</option>
+                  <option value="ollama">Ollama</option>
+                  <option value="openai-compatible">Custom</option>
+                </select>
+                <div class="prov-pills" id="prov-pills" data-idx="0" aria-hidden="true">
+                  <div class="prov-glider"></div>
+                  <button type="button" class="prov-btn" data-idx="0" data-prov="none" tabindex="-1" aria-pressed="true">Off</button>
+                  <button type="button" class="prov-btn" data-idx="1" data-prov="anthropic" tabindex="-1" aria-pressed="false">Claude</button>
+                  <button type="button" class="prov-btn" data-idx="2" data-prov="ollama" tabindex="-1" aria-pressed="false">Ollama</button>
+                  <button type="button" class="prov-btn" data-idx="3" data-prov="openai-compatible" tabindex="-1" aria-pressed="false">Custom</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="reveal" id="prov-reveal">
+              <div class="reveal-inner">
+                <div class="prov-fields" data-for="anthropic" hidden>
+                  <div class="row">
+                    <div class="text">
+                      <label for="ANTHROPIC_API_KEY">Claude API key</label>
+                      <p class="help" id="ANTHROPIC_API_KEY-help">From console.anthropic.com (billed per photo).</p>
+                      <p class="error" id="ANTHROPIC_API_KEY-error"></p>
+                    </div>
+                    <input type="password" id="ANTHROPIC_API_KEY" maxlength="256" spellcheck="false" placeholder="sk-ant-…" aria-describedby="ANTHROPIC_API_KEY-help ANTHROPIC_API_KEY-error">
+                  </div>
+                  <div class="row">
+                    <div class="text">
+                      <label for="ANTHROPIC_MODEL">Model</label>
+                      <p class="help" id="ANTHROPIC_MODEL-help">Leave blank for openNutrition's default.</p>
+                      <p class="error" id="ANTHROPIC_MODEL-error"></p>
+                    </div>
+                    <input type="text" id="ANTHROPIC_MODEL" maxlength="80" spellcheck="false" placeholder="claude-opus-5-5" aria-describedby="ANTHROPIC_MODEL-help ANTHROPIC_MODEL-error">
+                  </div>
+                </div>
+
+                <div class="prov-fields" data-for="ollama" hidden>
+                  <div class="row">
+                    <div class="text">
+                      <label for="OLLAMA_BASE_URL">Ollama address</label>
+                      <p class="help" id="OLLAMA_BASE_URL-help">Local or home-network Ollama server.</p>
+                      <p class="error" id="OLLAMA_BASE_URL-error"></p>
+                    </div>
+                    <input type="text" id="OLLAMA_BASE_URL" maxlength="200" spellcheck="false" placeholder="http://localhost:11434" aria-describedby="OLLAMA_BASE_URL-help OLLAMA_BASE_URL-error">
+                  </div>
+                  <div class="row">
+                    <div class="text">
+                      <label for="OLLAMA_MODEL">Vision model</label>
+                      <p class="help" id="OLLAMA_MODEL-help">Leave blank for gemma3:4b.</p>
+                      <p class="error" id="OLLAMA_MODEL-error"></p>
+                    </div>
+                    <input type="text" id="OLLAMA_MODEL" maxlength="80" spellcheck="false" placeholder="gemma3:4b" aria-describedby="OLLAMA_MODEL-help OLLAMA_MODEL-error">
+                  </div>
+                </div>
+
+                <div class="prov-fields" data-for="openai-compatible" hidden>
+                  <div class="row">
+                    <div class="text">
+                      <label for="OPENAI_COMPAT_BASE_URL">Endpoint URL</label>
+                      <p class="help" id="OPENAI_COMPAT_BASE_URL-help">OpenAI-compatible /chat/completions base URL.</p>
+                      <p class="error" id="OPENAI_COMPAT_BASE_URL-error"></p>
+                    </div>
+                    <input type="text" id="OPENAI_COMPAT_BASE_URL" maxlength="200" spellcheck="false" placeholder="https://…" aria-describedby="OPENAI_COMPAT_BASE_URL-help OPENAI_COMPAT_BASE_URL-error">
+                  </div>
+                  <div class="row">
+                    <div class="text">
+                      <label for="OPENAI_COMPAT_API_KEY">API key</label>
+                      <p class="help" id="OPENAI_COMPAT_API_KEY-help">Optional for local servers.</p>
+                      <p class="error" id="OPENAI_COMPAT_API_KEY-error"></p>
+                    </div>
+                    <input type="password" id="OPENAI_COMPAT_API_KEY" maxlength="256" spellcheck="false" aria-describedby="OPENAI_COMPAT_API_KEY-help OPENAI_COMPAT_API_KEY-error">
+                  </div>
+                  <div class="row">
+                    <div class="text">
+                      <label for="OPENAI_COMPAT_MODEL">Model</label>
+                      <p class="help" id="OPENAI_COMPAT_MODEL-help">Model identifier expected by that endpoint.</p>
+                      <p class="error" id="OPENAI_COMPAT_MODEL-error"></p>
+                    </div>
+                    <input type="text" id="OPENAI_COMPAT_MODEL" maxlength="80" spellcheck="false" aria-describedby="OPENAI_COMPAT_MODEL-help OPENAI_COMPAT_MODEL-error">
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
     </fieldset>
   </form>
 
   <footer>
     <p id="status" role="status" aria-live="polite"></p>
     <div class="bar choose">
-      <button type="button" class="quiet" data-action="file">Edit settings file…</button>
+      <button type="button" class="quiet" id="file-btn" data-action="file">Edit settings file…</button>
       <span class="spacer"></span>
       <button type="button" class="second" id="close">Close</button>
       <button type="submit" class="main" id="save" form="form" disabled>Save…</button>
@@ -254,35 +505,51 @@ html.confirming .confirm, html.discarding .discard { display: flex; animation: s
 </main>
 <script>
 'use strict'
-// The same keys and limits as settings.rs FORM; the tray checks them again.
-const KEYS = ['RP_NAME', 'INVITE_ONLY', 'ALLOW_GUEST', 'PASSWORD_LOGIN', 'SESSION_DAYS', 'ADMIN_DATA_VIEW', 'AUDIT_LOG', 'AUDIT_DAYS', 'AUDIT_IP']
+// The same keys and limits as settings.rs FORM and NUTRITION_FORM; the tray checks them again.
+const KEYS = ['RP_NAME', 'INVITE_ONLY', 'ALLOW_GUEST', 'PASSWORD_LOGIN', 'SESSION_DAYS', 'ADMIN_DATA_VIEW', 'COACH_DISABLED', 'AUDIT_LOG', 'AUDIT_DAYS', 'AUDIT_IP']
+const NUTRITION_KEYS = ['REGISTRATION_OPEN', 'LOGIN_REQUIRED', 'SESSION_DAYS', 'OFF_ENABLED', 'DSLD_ENABLED', 'AI_PROVIDER', 'ANTHROPIC_API_KEY', 'ANTHROPIC_MODEL', 'OLLAMA_BASE_URL', 'OLLAMA_MODEL', 'OPENAI_COMPAT_BASE_URL', 'OPENAI_COMPAT_API_KEY', 'OPENAI_COMPAT_MODEL']
 const DAYS = { SESSION_DAYS: [1, 3650], AUDIT_DAYS: [0, 3650] }
+const NUT_TEXT_MAX = { ANTHROPIC_API_KEY: 256, ANTHROPIC_MODEL: 80, OLLAMA_BASE_URL: 200, OLLAMA_MODEL: 80, OPENAI_COMPAT_BASE_URL: 200, OPENAI_COMPAT_API_KEY: 256, OPENAI_COMPAT_MODEL: 80 }
+const PROVIDERS = ['none', 'anthropic', 'ollama', 'openai-compatible']
 const $ = (id) => document.getElementById(id)
 const root = document.documentElement
 const send = (m) => { try { window.ipc.postMessage(m) } catch (_) { /* preview in a browser */ } }
 let base = null
+let nutBase = null
+let activeTab = 'gym'
 let saving = false
 
-function read(k) {
-  const el = $(k)
+const nutId = (k) => (k === 'SESSION_DAYS' ? 'NUT_SESSION_DAYS' : k)
+
+function read(id, k, isDays) {
+  const el = $(id)
   if (el.type === 'checkbox') return el.checked
-  if (k in DAYS) return /^\d+$/.test(el.value.trim()) ? Number(el.value.trim()) : el.value.trim()
+  if (isDays) return /^\d+$/.test(el.value.trim()) ? Number(el.value.trim()) : el.value.trim()
   return el.value.trim()
 }
 
-function write(k, v) {
-  const el = $(k)
+function write(id, v) {
+  const el = $(id)
   if (el.type === 'checkbox') el.checked = !!v
-  else el.value = String(v)
+  else el.value = String(v ?? '')
+}
+
+function textCharsProblem(v) {
+  if (/["`\\]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return 'Leave out ", ` and \\.'
+  if (/^'|'$/.test(v)) return "Don't start or end with '."
+  return ''
 }
 
 // What's wrong with a value, in words; '' when it's fine.
-function problem(k, v) {
+function problem(k, v, maxText) {
   if (k === 'RP_NAME') {
     if (!v) return 'Enter a name.'
     if ([...v].length > 40) return 'Use 40 characters or fewer.'
-    if (/["`\\]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) return 'Leave out ", ` and \\.'
-    if (/^'|'$/.test(v)) return "Don't start or end with '."
+    return textCharsProblem(v)
+  }
+  if (maxText) {
+    if ([...v].length > maxText) return `Use ${maxText} characters or fewer.`
+    return textCharsProblem(v)
   }
   if (k in DAYS) {
     const [lo, hi] = DAYS[k]
@@ -291,29 +558,70 @@ function problem(k, v) {
   return ''
 }
 
-// As text, so a hand-written 1.5 in the file still reads as unchanged.
-const same = (k) => String(read(k)) === String(base[k])
+const sameGym = (k) => String(read(k, k, k in DAYS)) === String(base[k])
+const sameNut = (k) => !nutBase || String(read(nutId(k), k, k === 'SESSION_DAYS')) === String(nutBase[k] ?? '')
 
-function changes() {
+function gymChanges() {
   const c = {}
-  for (const k of KEYS) if (!same(k)) c[k] = read(k)
+  for (const k of KEYS) if (!sameGym(k)) c[k] = read(k, k, k in DAYS)
   return c
 }
 
+function nutritionChanges() {
+  if (!nutBase) return {}
+  const c = {}
+  for (const k of NUTRITION_KEYS) if (!sameNut(k)) c[k] = read(nutId(k), k, k === 'SESSION_DAYS')
+  return c
+}
+
+function hasChanges() {
+  return Object.keys(gymChanges()).length > 0 || Object.keys(nutritionChanges()).length > 0
+}
+
 // Shows a field's problem beside it, once its value differs from the saved one.
-function check(k) {
-  const err = $(k + '-error')
+function checkField(id, k, isSame, maxText) {
+  const err = $(id + '-error')
   if (!err) return ''
-  const p = same(k) ? '' : problem(k, read(k))
+  const p = isSame ? '' : problem(k, read(id, k, k in DAYS), maxText)
   if (err.textContent !== p) err.textContent = p
-  $(k).setAttribute('aria-invalid', p ? 'true' : 'false')
+  $(id).setAttribute('aria-invalid', p ? 'true' : 'false')
   return p
+}
+
+function syncProvider() {
+  const val = $('AI_PROVIDER').value
+  const idx = Math.max(0, PROVIDERS.indexOf(val))
+  const pills = $('prov-pills')
+  pills.dataset.idx = String(idx)
+  pills.querySelectorAll('.prov-btn').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.prov === val)))
+  $('prov-reveal').classList.toggle('open', val !== 'none')
+  document.querySelectorAll('.prov-fields').forEach((g) => { g.hidden = g.dataset.for !== val })
+  size()
+}
+
+function setTab(tab) {
+  activeTab = tab
+  $('seg-tabs').dataset.tab = tab
+  $('tab-gym').setAttribute('aria-selected', String(tab === 'gym'))
+  $('tab-nutrition').setAttribute('aria-selected', String(tab === 'nutrition'))
+  $('pane-gym').classList.toggle('active', tab === 'gym')
+  $('pane-nutrition').classList.toggle('active', tab === 'nutrition')
+  const fb = $('file-btn')
+  fb.dataset.action = tab === 'nutrition' ? 'file-nutrition' : 'file'
+  fb.textContent = tab === 'nutrition' ? 'Edit nutrition file…' : 'Edit settings file…'
+  size()
 }
 
 function update() {
   if (!base) return
-  const bad = KEYS.map(check).some(Boolean)
-  $('save').disabled = saving || bad || Object.keys(changes()).length === 0
+  const badGym = KEYS.map((k) => checkField(k, k, sameGym(k), 0)).some(Boolean)
+  const badNut = nutBase ? NUTRITION_KEYS.map((k) => checkField(nutId(k), k, sameNut(k), NUT_TEXT_MAX[k] || 0)).some(Boolean) : false
+  const gymDirty = Object.keys(gymChanges()).length > 0
+  const nutDirty = Object.keys(nutritionChanges()).length > 0
+  $('dirty-gym').classList.toggle('show', gymDirty)
+  $('dirty-nutrition').classList.toggle('show', nutDirty)
+  $('save').disabled = saving || badGym || badNut || (!gymDirty && !nutDirty)
+  $('coach-spark').classList.toggle('on', $('COACH_DISABLED').checked)
   const log = $('AUDIT_LOG').checked
   document.querySelectorAll('[data-needs=AUDIT_LOG]').forEach((row) => {
     row.classList.toggle('moot', !log)
@@ -341,7 +649,7 @@ function mode(m) {
 let sent = 0
 function size() { const h = Math.ceil($('page').offsetHeight); if (base && h !== sent) { sent = h; send('size:' + h) } }
 
-// Draws what openGym uses now; it becomes the baseline changes are measured from.
+// Draws what openGym and openNutrition use now; it becomes the baseline changes are measured from.
 window.render = function (s) {
   const first = !base
   base = s.values
@@ -349,6 +657,19 @@ window.render = function (s) {
   // Without https://, as the panel shows it; the whole address on hover.
   $('address').textContent = s.address.replace(/^https?:\/\//, '').replace(/\/$/, '')
   $('address').title = s.address
+
+  $('tab-wrap').hidden = !s.nutrition
+  if (s.nutrition) {
+    nutBase = s.nutrition.values
+    for (const k of NUTRITION_KEYS) write(nutId(k), nutBase[k])
+    const na = s.nutrition.address || ''
+    $('nut-address').textContent = na.replace(/^https?:\/\//, '').replace(/\/$/, '') || 'Local only'
+    $('nut-address').title = na
+    syncProvider()
+  } else {
+    nutBase = null
+    if (activeTab === 'nutrition') setTab('gym')
+  }
   update()
   if (first) size()
 }
@@ -362,8 +683,8 @@ window.saved = function (r) {
   root.classList.remove('saving')
   if (r.ok && r.state) window.render(r.state)
   update()
-  if (r.error) status(r.ok ? `Saved, but openGym didn't restart: ${r.error}` : `Not saved: ${r.error}`, 'bad')
-  else status('Saved. openGym restarted.', 'ok')
+  if (r.error) status(r.ok ? `Saved, but the server didn't restart: ${r.error}` : `Not saved: ${r.error}`, 'bad')
+  else status('Saved. Server restarted.', 'ok')
   $(r.ok ? 'close' : 'save').focus()
 }
 
@@ -371,7 +692,7 @@ window.saved = function (r) {
 window.requestClose = function () {
   if (root.classList.contains('confirming')) return back()
   if (root.classList.contains('discarding')) return keep()
-  if (saving || !base || Object.keys(changes()).length === 0) return send('close')
+  if (saving || !base || !hasChanges()) return send('close')
   mode('discard')
   $('keep').focus()
 }
@@ -385,12 +706,12 @@ $('form').addEventListener('submit', (e) => {
   $('save-now').focus()
 })
 $('save-now').addEventListener('click', () => {
-  const c = changes()
+  const c = { opengym: gymChanges(), nutrition: nutritionChanges() }
   saving = true
   mode(null)
   $('fields').disabled = true
   $('save').disabled = true
-  status('Saving and restarting openGym…', 'busy')
+  status('Saving and restarting…', 'busy')
   send('save:' + JSON.stringify(c))
 })
 $('back').addEventListener('click', back)
@@ -399,8 +720,19 @@ $('keep').addEventListener('click', keep)
 $('discard').addEventListener('click', () => send('close'))
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-action]')
-  if (b && ['admin', 'file'].includes(b.dataset.action)) send(b.dataset.action)
+  if (b && ['admin', 'file', 'file-nutrition'].includes(b.dataset.action)) send(b.dataset.action)
+  const tab = e.target.closest('button[data-tab]')
+  if (tab) setTab(tab.dataset.tab)
+  const prov = e.target.closest('button[data-prov]')
+  if (prov) {
+    $('AI_PROVIDER').value = prov.dataset.prov
+    $('AI_PROVIDER').focus()
+    syncProvider()
+    if (!saving) status('')
+    update()
+  }
 })
+$('AI_PROVIDER').addEventListener('change', () => { syncProvider(); update() })
 $('form').addEventListener('input', () => { if (!saving) status(''); update() })
 $('form').addEventListener('change', update)
 
@@ -418,7 +750,11 @@ if (location.hash !== '#demo') document.addEventListener('DOMContentLoaded', () 
 if (location.hash === '#demo') {
   window.render({
     address: 'https://your-mac.tail1234.ts.net',
-    values: { RP_NAME: 'openGym', INVITE_ONLY: true, ALLOW_GUEST: false, PASSWORD_LOGIN: false, SESSION_DAYS: 90, ADMIN_DATA_VIEW: false, AUDIT_LOG: true, AUDIT_DAYS: 90, AUDIT_IP: 'off' },
+    values: { RP_NAME: 'openGym', INVITE_ONLY: true, ALLOW_GUEST: false, PASSWORD_LOGIN: false, SESSION_DAYS: 90, ADMIN_DATA_VIEW: false, COACH_DISABLED: true, AUDIT_LOG: true, AUDIT_DAYS: 90, AUDIT_IP: 'off' },
+    nutrition: {
+      address: 'https://your-mac.tail1234.ts.net:8443',
+      values: { REGISTRATION_OPEN: false, LOGIN_REQUIRED: true, SESSION_DAYS: 30, OFF_ENABLED: true, DSLD_ENABLED: true, AI_PROVIDER: 'none', ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: '', OLLAMA_BASE_URL: 'http://localhost:11434', OLLAMA_MODEL: 'gemma3:4b', OPENAI_COMPAT_BASE_URL: '', OPENAI_COMPAT_API_KEY: '', OPENAI_COMPAT_MODEL: '' },
+    },
   })
 }
 </script>

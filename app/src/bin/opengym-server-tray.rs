@@ -176,16 +176,20 @@ fn handover(ours: Option<&str>, disk: Option<&str>, since: Option<u64>, now: u64
 enum Start {
     Setup,
     Upgrade,
+    Nutrition,
     Media,
 }
 
-/// The flow the tray opens by itself at start, if any.
-fn first_flow(env: bool, setup_unfinished: bool, installed: Option<&str>, build: Option<&str>, media: bool) -> Option<Start> {
+/// The flow the tray opens by itself at start, if any. openNutrition's set-up follows set-up or an
+/// update (as its own flow, so openGym never waits on it), and comes before the exercise pictures.
+fn first_flow(env: bool, setup_unfinished: bool, installed: Option<&str>, build: Option<&str>, nutrition: bool, media: bool) -> Option<Start> {
     // Set-up writes the installed build last, so a build.txt without it means set-up never finished.
     if !env || setup_unfinished || (build.is_some() && installed.is_none()) {
         Some(Start::Setup)
     } else if build.is_some() && installed != build {
         Some(Start::Upgrade)
+    } else if nutrition {
+        Some(Start::Nutrition)
     } else {
         media.then_some(Start::Media)
     }
@@ -246,6 +250,8 @@ enum Ev {
     /// A start or restart the panel, menu or settings asked for has returned (with what went wrong).
     Done(Option<String>),
     Seen(Box<Seen>),
+    /// Set-up or an update finished: openNutrition's set-up, if it still needs one.
+    Nutrition,
     Quit,
 }
 
@@ -445,17 +451,48 @@ fn open_settings(target: &EventLoopWindowTarget<Ev>, monitor: Rect, proxy: &Even
     Ok(SettingsWin { view, window, monitor, shown: false })
 }
 
-/// The settings page's render call: what openGym uses now.
-fn settings_script(q: &Paths) -> String {
-    format!("render({})", settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default()))
+/// The settings page's render state: openGym, plus openNutrition when set up.
+fn settings_state(q: &Paths) -> serde_json::Value {
+    let mut state = settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default());
+    state["nutrition"] = fs::read_to_string(q.nutrition_env()).ok().map(|t| settings::nutrition_form_state(&t)).unwrap_or(serde_json::Value::Null);
+    state
 }
 
-/// Writes the page's changes into .env (checked again, other lines kept). Err says why nothing changed.
-fn save_settings(q: &Paths, changes: &str) -> Result<(), String> {
-    let file = q.env_file();
-    let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
-    let text = settings::apply_form(&text, changes)?;
-    flows::write_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", file.display()))
+/// The settings page's render call: what openGym (and openNutrition) use now.
+fn settings_script(q: &Paths) -> String {
+    format!("render({})", settings_state(q))
+}
+
+/// Validates then writes the page's changes into .env and nutrition.env (other lines kept).
+fn save_settings(q: &Paths, payload: &str) -> Result<(), String> {
+    let v: serde_json::Value = serde_json::from_str(payload).map_err(|_| "The settings page sent something unreadable.".to_string())?;
+    let (og, nut) = match v.as_object() {
+        Some(m) if m.contains_key("opengym") || m.contains_key("nutrition") => (m.get("opengym"), m.get("nutrition")),
+        _ => (Some(&v), None),
+    };
+    let og_text = match og.and_then(|x| x.as_object()).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let file = q.env_file();
+            let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
+            Some(settings::apply_form(&text, &serde_json::to_string(m).unwrap())?)
+        }
+        None => None,
+    };
+    let nut_text = match nut.and_then(|x| x.as_object()).filter(|m| !m.is_empty()) {
+        Some(m) => {
+            let file = q.nutrition_env();
+            let text = fs::read_to_string(&file).map_err(|e| format!("couldn't read {}: {e}", file.display()))?;
+            Some(settings::apply_nutrition_form(&text, &serde_json::to_string(m).unwrap())?)
+        }
+        None => None,
+    };
+    if let Some(text) = og_text {
+        flows::write_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", q.env_file().display()))?;
+    }
+    if let Some(text) = nut_text {
+        flows::write_nutrition_env(q, &text).map_err(|e| format!("couldn't write {}: {e}", q.nutrition_env().display()))?;
+    }
+    Ok(())
 }
 
 /// The panel's render call for what the tray last saw.
@@ -561,7 +598,7 @@ fn start_flow(p: &Paths, q: &Paths) -> Option<Start> {
     let wanted = fs::read_to_string(q.resources.join("media-source.txt")).ok().and_then(|t| media::media_source(&t)).map(|(_, tree)| tree);
     let media = media::media_needed(media::installed_media(q).as_deref(), wanted.as_deref());
     let (installed, build) = (read_trim(&p.root.join(".installed-build")), read_trim(&p.resources.join("build.txt")));
-    first_flow(p.env_file().exists(), setup_unfinished, installed.as_deref(), build.as_deref(), media)
+    first_flow(p.env_file().exists(), setup_unfinished, installed.as_deref(), build.as_deref(), flows::nutrition_needed(p), media)
 }
 
 /// The icon's messages go to tray.log however it was started: at login, by `open` after an
@@ -617,12 +654,13 @@ fn main() {
     let (phone_i, update_i) = (item("Phone access…", true), item("", true));
     let (open_i, settings_i, restart_i, log_i, uninstall_i, quit_i) =
         (item("Open openGym", true), item("Settings…", true), item("Restart server", true), item("Show log", true), item("Uninstall…", true), item("Quit icon", true));
+    let nutrition_i = item("Open openNutrition", true);
     // Linux trays give no click, only the menu: its first item opens the panel.
     let linux = cfg!(all(unix, not(target_os = "macos")));
     let (panel_i, sep_top, sep) = (item("Open panel…", true), PredefinedMenuItem::separator(), PredefinedMenuItem::separator());
     let menu = Menu::new();
     let mut items: Vec<&dyn IsMenuItem> = if linux { vec![&panel_i, &sep_top] } else { vec![] };
-    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &settings_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
+    items.extend([&status_i as &dyn IsMenuItem, &version_i, &activity_i, &phone_i, &sep, &open_i, &nutrition_i, &settings_i, &restart_i, &log_i, &uninstall_i, &quit_i]);
     menu.append_items(&items).expect("menu");
     let update_at = if linux { 6 } else { 4 };
 
@@ -685,14 +723,30 @@ fn main() {
                 }
                 #[cfg(target_os = "macos")]
                 app_menu.init_for_nsapp();
-                let opened = match start_flow(&p, &q) {
+                let start = start_flow(&p, &q);
+                let opened = match start {
                     Some(Start::Setup) => show_flow(&mut current, flows::setup(&p, flows::Mode::Local), Some(p.env_file())),
                     Some(Start::Upgrade) => show_flow(&mut current, flows::upgrade(&p), Some(p.env_file())),
+                    Some(Start::Nutrition) => show_flow(&mut current, flows::nutrition(&p), Some(p.env_file())),
                     Some(Start::Media) => show_flow(&mut current, flows::media(&q), Some(q.env_file())),
                     None => None,
                 };
+                // Once set-up or the update is done, openNutrition's set-up follows.
+                if matches!(start, Some(Start::Setup | Start::Upgrade))
+                    && let Some(f) = opened.clone()
+                {
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        while self::busy(&f.state()) {
+                            std::thread::sleep(Duration::from_millis(500));
+                        }
+                        if f.state().finished {
+                            let _ = proxy.send_event(Ev::Nutrition);
+                        }
+                    });
+                }
                 // Windows has no start entry for the server itself: the tray starts it.
-                if cfg!(windows) && opened.is_none() && q.env_file().exists() {
+                if cfg!(windows) && !matches!(start, Some(Start::Setup | Start::Upgrade)) && q.env_file().exists() {
                     let q = q.clone();
                     std::thread::spawn(move || autostart::ensure_running(&q).unwrap_or_else(|e| notify(&e)));
                 }
@@ -826,6 +880,11 @@ fn main() {
                         notify(&format!("Couldn't open the settings file: {e}"));
                     }
                 }
+                "file-nutrition" => {
+                    if let Err(e) = cmd::open_text(&q.nutrition_env()) {
+                        notify(&format!("Couldn't open the nutrition settings file: {e}"));
+                    }
+                }
                 s if s.starts_with("size:") => {
                     let h = s["size:".len()..].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0);
                     if let (Some(w), Some(h)) = (settings_win.as_mut(), h) {
@@ -867,15 +926,18 @@ fn main() {
                 if std::mem::take(&mut saving)
                     && let Some(w) = &settings_win
                 {
-                    let state = settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default());
+                    let state = settings_state(&q);
                     let _ = w.view.evaluate_script(&format!("saved({})", serde_json::json!({ "ok": true, "error": error, "state": state })));
                 }
             }
             Event::UserEvent(Ev::Menu(e)) => {
-                let named = [(&panel_i, "panel"), (&open_i, "open"), (&settings_i, "settings"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
+                let named = [(&panel_i, "panel"), (&open_i, "open"), (&nutrition_i, "open-nutrition"), (&settings_i, "settings"), (&phone_i, "phone"), (&update_i, "update"), (&restart_i, "restart"), (&log_i, "log"), (&uninstall_i, "uninstall"), (&quit_i, "quit")];
                 action = named.iter().find(|(i, _)| i.id() == &e.id).map(|(_, a)| a.to_string());
             }
             Event::UserEvent(Ev::Quit) => *control_flow = ControlFlow::Exit,
+            Event::UserEvent(Ev::Nutrition) if flows::nutrition_needed(&p) => {
+                show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));
+            }
             _ => {}
         }
         // The menu's items and the panel's buttons: the same actions.
@@ -894,6 +956,20 @@ fn main() {
                 },
             },
             "open" => open(&settings::address(&fs::read_to_string(q.env_file()).unwrap_or_default())),
+            // Its own address: the phone one once published, else this computer's (set up first if needed).
+            "open-nutrition" => match fs::read_to_string(q.nutrition_env()).ok().and_then(|t| settings::env_value(&t, "APP_URL")).filter(|_| !flows::nutrition_needed(&p)) {
+                Some(url) => open(&url),
+                None => {
+                    show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));
+                }
+            },
+            "nutrition-setup" => {
+                show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));
+            }
+            "nutrition-log" => {
+                let log = q.logs.join("nutrition.log");
+                open(&if log.exists() { log } else { q.logs.clone() }.to_string_lossy());
+            }
             "phone" => match last.as_ref().map(|s| &s.phone) {
                 Some(PhoneStatus::Ready) => {
                     show_flow(&mut current, flows::phone(&q, false), Some(q.env_file()));
@@ -1061,6 +1137,9 @@ mod tests {
             update_ready: false,
             flow_problem: None,
             problem: None,
+            nutrition: None,
+            nutrition_version: None,
+            nutrition_address: None,
         }
     }
 
@@ -1101,13 +1180,14 @@ mod tests {
     #[test]
     fn start_up_and_alert_rules() {
         // Start-up flow.
-        assert_eq!(first_flow(false, false, None, Some("1.4.5-1"), false), Some(Start::Setup));
-        assert_eq!(first_flow(true, true, Some("1.4.5-1"), Some("1.4.5-1"), false), Some(Start::Setup));
-        assert_eq!(first_flow(true, false, None, Some("1.4.5-1"), false), Some(Start::Setup));
-        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.6-1"), true), Some(Start::Upgrade));
-        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), true), Some(Start::Media));
-        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), false), None);
-        assert_eq!(first_flow(true, false, None, None, false), None, "no build.txt (a dev build): no loop");
+        assert_eq!(first_flow(false, false, None, Some("1.4.5-1"), true, false), Some(Start::Setup));
+        assert_eq!(first_flow(true, true, Some("1.4.5-1"), Some("1.4.5-1"), true, false), Some(Start::Setup));
+        assert_eq!(first_flow(true, false, None, Some("1.4.5-1"), false, false), Some(Start::Setup));
+        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.6-1"), true, true), Some(Start::Upgrade), "openNutrition after the update");
+        assert_eq!(first_flow(true, false, Some("3.0.0-1"), Some("3.0.0-1"), true, true), Some(Start::Nutrition), "before the pictures");
+        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), false, true), Some(Start::Media));
+        assert_eq!(first_flow(true, false, Some("1.4.5-1"), Some("1.4.5-1"), false, false), None);
+        assert_eq!(first_flow(true, false, None, None, false, false), None, "no build.txt (a dev build): no loop");
         // Alerts: once after a minute down, once when back, nothing for a short blip.
         let (b, a, fire) = next_alert(None, false, false, 100);
         assert_eq!((b, a, fire), (Some(100), false, false));

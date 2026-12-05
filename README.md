@@ -1,10 +1,11 @@
 # openGym Server (unofficial)
 
-Runs [openGym](https://github.com/DuarteSantos8/openGym) on your own computer: macOS, Windows or
-Linux. The server starts with the computer. An icon shows whether it is up. Your phone reaches it
+Runs [openGym](https://github.com/DuarteSantos8/openGym) and
+[openNutrition](https://github.com/DuarteSantos8/openNutrition) on your own computer: macOS, Windows
+or Linux. The server starts with the computer. An icon shows whether it is up. Your phone reaches it
 through [Tailscale](https://tailscale.com).
 
-This is not part of openGym and not made by its authors.
+This is not part of openGym or openNutrition and not made by their authors.
 
 Download it from [Releases](https://github.com/cubetes/opengym-server/releases). Early version: on Windows
 and Linux it is tested by the automated build only, not yet on a real desktop.
@@ -99,6 +100,24 @@ This publishes openGym inside your Tailscale network at an address like
 `https://your-computer.your-tailnet.ts.net`. Only your own signed-in devices can open it. Open that
 address on your phone and create your account there.
 
+## openNutrition
+
+openNutrition tracks what you eat: meals, a barcode scanner, supplements and body weight. It runs
+next to openGym, with its own database (PostgreSQL, shipped with the app) and about 13,600 foods
+built in. After set-up or the update to 3.0.0 it sets itself up; the panel's **Nutrition** row says
+how it is and opens it.
+
+- **Phone:** with phone access on, it gets its own address on the same computer name, with its own
+  port, like `https://your-computer.your-tailnet.ts.net:8443`. Use that address in the openNutrition
+  app or your phone's browser. The first account you make becomes its admin; nobody else can sign up
+  unless you invite them.
+- **Linking the two:** in openNutrition, Settings → Connected apps → Link openGym shows a code. In
+  openGym, Settings → Integrations → Sister apps → openNutrition: enter openNutrition's address and
+  the code. openGym then shows your nutrition; openNutrition reads your body weight from openGym.
+- **Photo analysis:** off until you turn it on in openNutrition's settings with your own AI key.
+- **Food lookups:** barcodes and some searches ask Open Food Facts and the NIH supplement database
+  on the internet. The app identifies itself to them by this project's address, never yours.
+
 ## Computers without a screen
 
 On a Linux computer with no desktop, set-up runs in the terminal:
@@ -141,7 +160,15 @@ it and run its `opengym-server-tray`). If the icon is already running, it hands 
 | Linux | `~/.local/share/opengym-server` | `backups` in the data folder | `~/.local/state/opengym-server` |
 
 The server makes one backup a day and keeps the newest 14. `opengym-server backup` makes today's
-backup now.
+backup now. Each day's backup holds openGym's data and `nutrition.dump`, openNutrition's database;
+a day counts only when both are there. Before a new openNutrition version first runs, its database is
+also saved as `nutrition-before-<version>.dump` (the last 3 are kept), and openNutrition waits until
+that has worked.
+
+To put openNutrition's database back from a backup, run
+`opengym-server restore-nutrition <file>.dump`. It stops the server, replaces the database with the
+backup's, and starts the server again. openGym's data is a plain copy: stop the server and copy a
+day's folder back over `data`.
 
 ## Remove
 
@@ -196,4 +223,5 @@ install then needs one update by hand.
 
 ## Licence
 
-AGPL-3.0-or-later, the same as openGym. See `LICENSE`.
+AGPL-3.0-or-later, the same as openGym and openNutrition. See `LICENSE`. PostgreSQL ships under the
+PostgreSQL licence (`postgres/LICENSE` in the app).

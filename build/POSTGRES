@@ -1,0 +1,6 @@
+# PostgreSQL shipped with the app: theseus-rs/postgresql-binaries, one SHA-256 per target.
+17.12.0
+aarch64-apple-darwin 2f752033b208f9a6a12ef64a9ee23bf19149cff160841980db1e221bf7d24809
+x86_64-pc-windows-msvc 11c843939c303aceb70ad79d4c3c27da4b7dec2ffb2d5022ec8edd501517b21b
+x86_64-unknown-linux-gnu af316b6e42266ec0a153bdc9194e0b1b5f12c9ce4f0b13d9a96dfca77d9aaecc
+aarch64-unknown-linux-gnu 9b3ca376cbdecb297711f9b09bfe834ae0f7c231042de58b7cb4bb2c0a526301

@@ -8,10 +8,10 @@ usage() { echo "usage: build/package.sh macos-arm64|windows-x64|linux-x64|linux-
 [ $# -eq 3 ] || usage
 TARGET=$1 PREP=$2 N=$3
 case $TARGET in
-    macos-arm64) PLAT=darwin-arm64 TRIPLE=aarch64-apple-darwin TOP="openGym Server.app" STEPS=6 ;;
-    windows-x64) PLAT=win-x64 TRIPLE=x86_64-pc-windows-msvc TOP="openGym Server" STEPS=5 ;;
-    linux-x64) PLAT=linux-x64 TRIPLE=x86_64-unknown-linux-gnu TOP=opengym-server STEPS=5 ;;
-    linux-arm64) PLAT=linux-arm64 TRIPLE=aarch64-unknown-linux-gnu TOP=opengym-server STEPS=5 ;;
+    macos-arm64) PLAT=darwin-arm64 SPLAT=darwin-arm64 TRIPLE=aarch64-apple-darwin TOP="openGym Server.app" STEPS=8 ;;
+    windows-x64) PLAT=win-x64 SPLAT=win32-x64 TRIPLE=x86_64-pc-windows-msvc TOP="openGym Server" STEPS=7 ;;
+    linux-x64) PLAT=linux-x64 SPLAT=linux-x64 TRIPLE=x86_64-unknown-linux-gnu TOP=opengym-server STEPS=7 ;;
+    linux-arm64) PLAT=linux-arm64 SPLAT=linux-arm64 TRIPLE=aarch64-unknown-linux-gnu TOP=opengym-server STEPS=7 ;;
     *) usage ;;
 esac
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -32,6 +32,8 @@ VERSION=$(cat "$PREP/VERSION") || fail "$PREP has no VERSION; make it with build
 APP_VERSION=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"$/\1/p' "$REPO/app/Cargo.toml" | head -1)
 [ -n "$APP_VERSION" ] || fail "couldn't read this app's version from app/Cargo.toml."
 [ -d "$PREP/server/api" ] && [ -d "$PREP/server/dist" ] || fail "$PREP isn't a prepared server folder."
+NUT="$PREP/nutrition"
+[ -f "$NUT/server/server.js" ] && [ -f "$NUT/catalogue.dump" ] || fail "$PREP has no openNutrition; make it with build/prepare-nutrition.sh."
 
 step "Downloading Node 26 for $TARGET and checking its fingerprint"
 NODE_DIR=$(fetch_node "$PLAT" "$TMP")
@@ -79,12 +81,80 @@ cp "$NODE_DIR/LICENSE" "$R/node/"
 NODE_VERSION=$("$NODE" --version) || fail "the packaged node doesn't start."
 case $NODE_VERSION in v26.*) ;; *) fail "the packaged node is $NODE_VERSION, not 26." ;; esac
 
+step "Adding PostgreSQL and openNutrition"
+PG=$(fetch_postgres "$TRIPLE" "$TMP")
+mkdir -p "$R/postgres/bin"
+for t in postgres initdb pg_ctl pg_dump pg_restore psql; do cp "$PG/bin/$t$EXE" "$R/postgres/bin/" || fail "this PostgreSQL has no $t."; done
+# Windows keeps the libraries next to the programs.
+[ "$TARGET" != windows-x64 ] || cp "$PG"/bin/*.dll "$R/postgres/bin/"
+# Left out: JIT (LLVM, and jit is off), PL/Python and static libraries; together most of the size.
+(cd "$PG" && find lib share \( -type f -o -type l \) | grep -v -i -E 'llvm|bitcode|python|\.a$|\.lib$') | while read -r f; do
+    mkdir -p "$R/postgres/$(dirname "$f")" && cp -P "$PG/$f" "$R/postgres/$f"
+done
+# PostgreSQL's licence and those of the libraries it ships with (OpenSSL, ICU, zstd, ...).
+cp "$PG/LICENSE" "$R/postgres/LICENSE"
+[ -d "$PG/dependency-notices" ] || fail "this PostgreSQL has no dependency-notices."
+cp -R "$PG/dependency-notices" "$R/postgres/dependency-notices"
+cp -R "$NUT/server" "$R/server/nutrition"
+cp "$NUT/catalogue.dump" "$R/nutrition-catalogue.dump"
+cp "$NUT/VERSION" "$R/NUTRITION_VERSION"
+cp "$NUT/SOURCE.txt" "$R/SOURCE-openNutrition.txt" && cp "$NUT/LICENSE" "$R/LICENSE-openNutrition"
+# The image library (photo analysis) for this system, as openNutrition's lockfile pins it.
+IMG="$R/server/nutrition/node_modules/@img"
+[ -d "$R/server/nutrition/node_modules/sharp" ] || fail "openNutrition's server has no sharp."
+# Only the per-system packages go; @img also holds sharp's own helpers.
+rm -rf "$IMG"/sharp-* && mkdir -p "$IMG"
+"$NODE" -e 'const l = require(process.argv[1]).packages; for (const [k, v] of Object.entries(l)) if (k.startsWith("node_modules/@img/") && k.endsWith("-" + process.argv[2])) console.log(k.slice(18), v.resolved, v.integrity)' \
+    "$NUT/package-lock.json" "$SPLAT" > "$TMP/img.txt"
+[ -s "$TMP/img.txt" ] || fail "openNutrition's lockfile has no image library for $SPLAT."
+while read -r name url integrity; do
+    curl -fsSL "$url" -o "$TMP/img.tgz" || fail "couldn't download $url."
+    [ "sha512-$(openssl dgst -sha512 -binary "$TMP/img.tgz" | openssl base64 -A)" = "$integrity" ] || fail "$name doesn't match openNutrition's lockfile."
+    rm -rf "$TMP/package" && tar -xzf "$TMP/img.tgz" -C "$TMP" && mv "$TMP/package" "$IMG/$name"
+done < "$TMP/img.txt"
+if [ "$TARGET" = macos-arm64 ]; then
+    # Loaded by PostgreSQL and node, which the hardened runtime only lets load libraries signed like them.
+    find "$R/postgres/lib" "$R/server/nutrition/node_modules" -type f \( -name '*.dylib' -o -name '*.node' -o -name '*.so' \) \
+        -exec codesign --force --options runtime --timestamp=none -s - {} \;
+    for t in postgres initdb pg_ctl pg_dump pg_restore psql; do
+        codesign --force --options runtime --timestamp=none --entitlements "$REPO/build/postgres-entitlements.plist" -s - "$R/postgres/bin/$t"
+    done
+    codesign --force --options runtime --timestamp=none --entitlements "$REPO/build/entitlements.plist" -s - "$NODE"
+fi
+
+step "Checking PostgreSQL, the food catalogue and the image library"
+"$R/postgres/bin/postgres$EXE" --version | grep -q ' 17\.' || fail "the packaged PostgreSQL isn't 17."
+# A path with a space, like the real data folders (Application Support, AppData).
+CHK="$TMP/pg check"
+mkdir -p "$CHK" && printf 'check%s\n' "$$" > "$CHK/pw"
+"$R/postgres/bin/initdb$EXE" -D "$CHK/db" -U opennutrition --pwfile="$CHK/pw" -A scram-sha-256 -E UTF8 --locale=C >"$TMP/initdb.log" 2>&1 \
+    || fail "initdb failed: $(tail -3 "$TMP/initdb.log")"
+PGPORT=$("$NODE" -e "const s=require('net').createServer().listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close()})")
+# Started through pg_ctl, as the app's supervisor does (on Windows only pg_ctl may start it as an administrator).
+OPTS="-p $PGPORT -c listen_addresses=127.0.0.1 -c jit=off"
+[ "$TARGET" = windows-x64 ] || OPTS="$OPTS -c unix_socket_directories=''"
+"$R/postgres/bin/pg_ctl$EXE" -D "$CHK/db" -l "$TMP/pgcheck.log" -w -t 120 -o "$OPTS" start >/dev/null 2>&1 || fail "PostgreSQL didn't start: $(tail -5 "$TMP/pgcheck.log")"
+export PGPASSWORD="check$$"
+psql() { "$R/postgres/bin/psql$EXE" -h 127.0.0.1 -p "$PGPORT" -U opennutrition -qAt "$@"; }
+up=0; for _ in $(seq 60); do psql -d postgres -c 'select 1' >/dev/null 2>&1 && up=1 && break; sleep 0.5; done
+[ $up = 1 ] || fail "PostgreSQL didn't start: $(tail -5 "$TMP/pgcheck.log")"
+psql -d postgres -c 'create database opennutrition' >/dev/null || fail "couldn't create a database."
+"$R/postgres/bin/pg_restore$EXE" -h 127.0.0.1 -p "$PGPORT" -U opennutrition --no-owner -d opennutrition "$R/nutrition-catalogue.dump" 2>"$TMP/restore.log" \
+    || fail "the catalogue didn't restore: $(tail -3 "$TMP/restore.log")"
+FOODS=$(psql -d opennutrition -c 'select count(*) from foods')
+[ "$FOODS" -ge 13000 ] || fail "the restored catalogue has $FOODS foods."
+psql -d opennutrition -c "select similarity('banana','bananna')" >/dev/null || fail "pg_trgm doesn't work."
+"$R/postgres/bin/pg_dump$EXE" -h 127.0.0.1 -p "$PGPORT" -U opennutrition -Fc -f "$TMP/check.dump" opennutrition || fail "pg_dump failed."
+"$R/postgres/bin/pg_ctl$EXE" -D "$CHK/db" -m fast -w stop >/dev/null || fail "PostgreSQL didn't stop."
+unset PGPASSWORD
+(cd "$R/server/nutrition" && "$NODE" -e "require('sharp')({create:{width:2,height:2,channels:3,background:'#fff'}}).resize(1).png().toBuffer().then(b=>process.exit(b.length?0:1),e=>{console.error(e.message);process.exit(1)})") \
+    || fail "the image library (sharp) doesn't work here."
+
 PKG="$REPO/out/openGym-Server-$APP_VERSION-$N-$TARGET"
 mkdir -p "$REPO/out"
 if [ "$TARGET" = macos-arm64 ]; then
     step "Signing (ad hoc)"
-    # Inside out: node first (it needs the JIT entitlements), then our binaries, then the app.
-    codesign --force --options runtime --timestamp=none --entitlements "$REPO/build/entitlements.plist" -s - "$NODE"
+    # Inside out: node and PostgreSQL are signed above (before their checks), then our binaries, then the app.
     for b in $BINS; do codesign --force --options runtime --timestamp=none -s - "$B/$b"; done
     codesign --force --options runtime --timestamp=none -s - "$TMP/pkg/$TOP"
     codesign --verify --deep --strict "$TMP/pkg/$TOP" 2>"$TMP/verify.log" || fail "signature check: $(cat "$TMP/verify.log")"
@@ -115,6 +185,6 @@ else
     tar -czf "$PKG" -C "$TMP/pkg" "$TOP" || fail "couldn't make the archive."
 fi
 end_steps
-echo "✓ $PKG ($(du -h "$PKG" | cut -f1)), openGym Server $APP_VERSION, openGym $VERSION, Node $NODE_VERSION, total $(fmt $(($(date +%s) - T0)))"
+echo "✓ $PKG ($(du -h "$PKG" | cut -f1)), openGym Server $APP_VERSION, openGym $VERSION, openNutrition $(cat "$NUT/VERSION") ($FOODS foods), PostgreSQL $("$R/postgres/bin/postgres$EXE" --version | sed 's/.* //'), Node $NODE_VERSION, total $(fmt $(($(date +%s) - T0)))"
 [ "$TARGET" = macos-arm64 ] && echo "  Signed ad hoc: users allow it once in System Settings › Privacy & Security."
 exit 0
