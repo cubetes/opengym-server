@@ -127,7 +127,7 @@ button:focus-visible { outline: none; }
 /* What's new after an update: a quiet card until its close button says it was read. */
 .news { position: relative; padding: 10px 12px; border-radius: 10px; background: var(--btn); font-size: 12px; }
 .news[hidden] { display: none; }
-.news h2 { margin: 0 26px 4px 0; font-size: 13px; font-weight: 700; }
+.news h2 { margin: 0 26px 4px 0; font-size: 13px; font-weight: 700; outline: none; }
 .news h3 { margin: 6px 0 2px; font-size: 11px; font-weight: 600; color: var(--fg2); }
 .news ul { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 3px; }
 .news li { text-wrap: pretty; }
@@ -181,7 +181,7 @@ html.kbd.live .focus-ring { transition: transform 160ms ease, width 160ms ease, 
     </div>
   </div>
   <section class="news" id="news" hidden aria-labelledby="news-h">
-    <h2 id="news-h"></h2>
+    <h2 id="news-h" tabindex="-1"></h2>
     <div id="news-body"></div>
     <button type="button" class="close" data-action="news-seen" aria-label="Close what's new" title="Close">
       <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"></path></svg>
@@ -267,6 +267,8 @@ function press(id, from) {
   if (QUESTIONS[id]) return ask(id, from)
   // The card goes away: focus moves on instead of vanishing with it.
   if (id === 'news-seen') $('main').focus({ preventScroll: true })
+  // Asked for: once it's drawn, focus goes to it, so a screen reader reads it out.
+  if (id === 'news') newsAsked = true
   send(id)
 }
 
@@ -369,7 +371,8 @@ window.render = function (s, extra) {
 
   if (!prev) {
     root.classList.add('shown')
-    main.focus({ preventScroll: true })
+    // Unread news is the first thing read out; Enter still presses the main button.
+    ;($('news').hidden ? main : $('news-h')).focus({ preventScroll: true })
     // From the next draw on, changes animate.
     requestAnimationFrame(() => requestAnimationFrame(() => root.classList.add('live')))
   }
@@ -378,6 +381,7 @@ window.render = function (s, extra) {
 }
 
 // The What's new card: one release, or several (each under its version), newest first.
+let newsAsked = false
 function drawNews(news) {
   $('news').hidden = !news.length
   if (!news.length) return
@@ -399,6 +403,7 @@ function drawNews(news) {
     h.textContent = n.version
     return [h, ul]
   }))
+  if (newsAsked) { newsAsked = false; $('news-h').focus({ preventScroll: true }) }
 }
 
 // Leaving: fade, then the tray closes the window.

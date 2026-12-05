@@ -375,10 +375,10 @@ pub fn setup_steps(p: &Paths, mode: Mode, find: Find) -> Vec<Step> {
 
 pub fn setup(p: &Paths, mode: Mode) -> Flow {
     let q = installed(p);
+    // A first install has nothing new to tell, even while set-up is unfinished; the card is for updates.
+    let _ = crate::news::mark_seen(&q.root, env!("CARGO_PKG_VERSION"));
     Flow::new("Set-up", setup_steps(p, mode, Box::new(tailscale::current_cli)), &p.root).with_next(move || {
         mark_installed(&q);
-        // A first install has nothing new to tell; the card is for updates.
-        let _ = crate::news::mark_seen(&q.root, env!("CARGO_PKG_VERSION"));
         let o = env_value(&env(&q), "ORIGIN").unwrap_or_default();
         match mode {
             Mode::Headless => format!("Open {o} on your phone or computer."),
@@ -818,6 +818,14 @@ mod tests {
                 StepState::Failed(_) => "failed",
             })
             .collect()
+    }
+
+    #[test]
+    fn setup_marks_news_seen_before_it_runs() {
+        // An unfinished set-up must not show "What's new" on a first install.
+        let p = temp("flow-news");
+        let _flow = setup(&p, Mode::Local);
+        assert_eq!(crate::news::seen(&p.root).as_deref(), Some(env!("CARGO_PKG_VERSION")));
     }
 
     #[test]

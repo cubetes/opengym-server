@@ -742,6 +742,8 @@ fn main() {
             },
             Event::UserEvent(Ev::Panel(m)) => match m.as_str() {
                 "ready" => {
+                    // A new panel: What's new shows only if it's unread, until asked for again.
+                    news_asked = false;
                     if let Some(w) = &panel_win {
                         let _ = w.view.evaluate_script(&panel_script(last.as_deref(), busy, &p.root, news_asked));
                     }

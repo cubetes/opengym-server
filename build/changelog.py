@@ -15,10 +15,10 @@ OPENGYM_LINE = re.compile(r"^- New: runs openGym [0-9][0-9.]*\.$")
 
 def block(lines, version):
     """(start, end) of the lines under "## <version>", or None."""
-    head = f"## {version}"
-    if head not in lines:
+    heads = [i for i, l in enumerate(lines) if l.rstrip() == f"## {version}"]
+    if not heads:
         return None
-    start = lines.index(head) + 1
+    start = heads[0] + 1
     end = next((i for i in range(start, len(lines)) if lines[i].startswith("## ")), len(lines))
     return start, end
 
@@ -54,6 +54,7 @@ def test():
     assert section(log, "2.0.10") is None
     assert section(log, "1.4.6") is None
     assert section("# Changelog\n\n## 2.0.1\n\n## 2.0.0\n- New: x\n", "2.0.1") is None, "empty section"
+    assert section("## 2.0.2 \n- New: x\n", "2.0.2") == ["- New: x"], "trailing space, as the app reads it"
 
     added = opengym(log, "2.0.2", "1.4.7")
     assert added.startswith("# Changelog\n\nIntro.\n\n## 2.0.2\n- New: runs openGym 1.4.7.\n\n## 2.0.1\n"), added
