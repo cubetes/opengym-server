@@ -7,7 +7,7 @@ use opengym_server::steps::run_in_terminal;
 use opengym_server::{autostart, backup, cmd, settings, supervisor, update};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const HELP: &str = "openGym Server (unofficial): runs openGym on this computer.
@@ -172,6 +172,10 @@ fn update_flags(f: &[&str]) -> Option<(bool, Option<u32>)> {
 
 fn update(p: &Paths, flags: &[&str]) -> i32 {
     let Some((icon, after)) = update_flags(flags) else { return usage() };
+    if cfg!(windows) && !update::is_staged(p) && inside(std::env::current_dir().ok(), &p.install) {
+        eprintln!("Run this from another folder (for example: cd %USERPROFILE%). Windows can't replace the app's folder while a window is open in it.");
+        return 1;
+    }
     if let Some(pid) = after {
         // The icon quits once it has started us; Windows can't move its folder while it runs.
         // One that hangs is stopped, or it would stay beside the new icon.
@@ -207,8 +211,18 @@ fn update(p: &Paths, flags: &[&str]) -> i32 {
     }
     if icon {
         flows::start_icon(p);
+    } else if cfg!(windows) && after.is_some() {
+        // Started in a window of its own by `opengym-server update`: keep the result on screen.
+        println!("{}", if code == 0 { "Done. Press Enter to close this window." } else { "Press Enter to close this window." });
+        let _ = std::io::stdin().read_line(&mut String::new());
     }
     code
+}
+
+/// `dir` is `folder` or inside it, comparing the real paths (Windows paths differ in case and form).
+fn inside(dir: Option<PathBuf>, folder: &Path) -> bool {
+    let real = |d: &Path| fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+    dir.is_some_and(|d| real(&d).starts_with(real(folder)))
 }
 
 /// From the installed copy: download and check the newest release, then run its own `update`.
@@ -241,11 +255,21 @@ fn newest_release(p: &Paths) -> Option<i32> {
         return Some(1);
     };
     let mut c = std::process::Command::new(s.exe("opengym-server"));
-    c.arg("update");
+    // Never in the app's folder: Windows can't replace a folder a program has as its current one.
+    c.arg("update").current_dir(&p.root);
     if cfg!(windows) {
-        // Windows can't move a folder whose program runs: it waits for us, and prints on this console.
+        // Windows can't move a folder whose program runs, so we quit and the update waits for us. It
+        // runs in a window of its own: closing this one can't stop it halfway.
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0000_0010); // CREATE_NEW_CONSOLE
         let me = std::process::id().to_string();
-        return Some(c.args(["--after", &me]).spawn().map_or_else(|e| fail(&format!("Couldn't start the update: {e}")), |_| 0));
+        return Some(c.args(["--after", &me]).spawn().map_or_else(
+            |e| fail(&format!("Couldn't start the update: {e}")),
+            |_| {
+                println!("The update continues in a new window. Check there that it finishes.");
+                0
+            },
+        ));
     }
     Some(c.status().map_or_else(|e| fail(&format!("Couldn't start the update: {e}")), |st| st.code().unwrap_or(1)))
 }
@@ -304,6 +328,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_inside_the_app_folder() {
+        let app = std::env::temp_dir().join(format!("ogs-inside-{}", std::process::id())).join("app");
+        fs::create_dir_all(app.join("sub")).unwrap();
+        assert!(inside(Some(app.join("sub")), &app));
+        assert!(inside(Some(app.clone()), &app));
+        assert!(!inside(app.parent().map(Path::to_path_buf), &app));
+        assert!(!inside(None, &app));
+        fs::remove_dir_all(app.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn update_flags_accepted() {

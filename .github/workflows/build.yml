@@ -183,7 +183,7 @@ jobs:
             eval "$(dbus-launch --sh-syntax)" # a session bus here, so $! below is the icon itself
           fi
           if [ "$RUNNER_OS" = Windows ]; then
-            # Started inside the install folder: the update must still be able to replace it.
+            # Started inside the install folder, which the icon must leave (checked in tray.log below).
             PID=$(powershell -NoProfile -Command "(Start-Process -FilePath '$(cygpath -w "$TRAY")' -WorkingDirectory '$(cygpath -w "$H/app")' -PassThru).Id" | tr -d '\r')
           else
             "$TRAY" > "$RUNNER_TEMP/old-tray.log" 2>&1 &
@@ -226,6 +226,8 @@ jobs:
           grep -q "The old icon didn't quit, so it was stopped." "$RUNNER_TEMP/update.out" || fail "the hung old icon wasn't stopped by the update"
           # The old icon was started outside the app, so its line is there only if it logs by itself.
           [ "$(grep -c 'icon started' "$H/logs/tray.log")" -ge 2 ] || fail "the icons' messages aren't in tray.log"
+          # Each icon leaves the app's folder (Windows couldn't replace it): the old one was started in it.
+          grep 'icon started in' "$H/logs/tray.log" | grep -Eiq '[/\\]app[/\\]?\.$' && fail "an icon kept the app's folder as its current folder"
           show
           if [ "$RUNNER_OS" = Windows ]; then taskkill //F //IM opengym-server-tray.exe; else pkill -f opengym-server-tray; fi
       - if: always()
@@ -312,7 +314,9 @@ jobs:
           TAGS=$(gh release list --limit 1000 --json tagName --jq '.[].tagName')
           if grep -q "^v${VERSION//./\\.}-" <<<"$TAGS"; then echo "::error::openGym Server $VERSION is already released. Raise the version in app/Cargo.toml."; exit 1; fi
           # The openGym version of the last release: from its title, or (before 2.0.0) its tag.
-          LAST=$(gh release view --json name,tagName --jq '.name + "|" + .tagName' || true)
+          # Only a repo without releases has no last one; any other failure stops the release.
+          LAST=""
+          [ -z "$TAGS" ] || LAST=$(gh release view --json name,tagName --jq '.name + "|" + .tagName')
           PREV=$(sed -n 's/.*(openGym \([0-9.]*\)).*/\1/p' <<<"$LAST")
           [ -n "$PREV" ] || PREV=$(sed -n 's/.*|v\([0-9.]*\)-[0-9]*$/\1/p' <<<"$LAST")
           # A release that doesn't change openGym says what changed in the app.

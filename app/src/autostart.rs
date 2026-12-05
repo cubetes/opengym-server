@@ -34,6 +34,11 @@ fn xml(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
+/// Mac: the icon has a login item of its own (set-up wasn't headless).
+pub fn has_tray_entry() -> bool {
+    std::env::home_dir().is_some_and(|h| h.join("Library").join("LaunchAgents").join(format!("{TRAY_LABEL}.plist")).exists())
+}
+
 /// The Mac app a server login item starts (where set-up found it), from the item's plist.
 pub fn bundle_from_plist(plist: &str) -> Option<std::path::PathBuf> {
     let unxml = |s: &str| s.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");

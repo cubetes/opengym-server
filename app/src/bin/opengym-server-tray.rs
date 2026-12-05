@@ -122,7 +122,7 @@ fn look() -> Look {
     // GNOME draws tray icons at 16 px, KDE at 22: each gets its art doubled, which they shrink 2:1.
     if !desktop.to_uppercase().contains("KDE") {
         let shell = if desktop.to_uppercase().contains("GNOME") { tray_art::gnome_shell_major() } else { None };
-        return (if tray_art::gnome_bar_light(&desktop, shell, scheme) { "linux-light" } else { "linux-dark" }, 32, 1, high);
+        return (if tray_art::gnome_bar_light(&desktop, shell, scheme, high) { "linux-light" } else { "linux-dark" }, 32, 1, high);
     }
     // KDE's settings come in layers: the user's, kdedefaults (the chosen global theme's), then the
     // system's (XDG_CONFIG_DIRS, else /etc/xdg).
@@ -160,11 +160,11 @@ fn next_alert(bad_since: Option<u64>, alerted: bool, ok: bool, now: u64) -> (Opt
     (Some(since), alerted || fire, fire)
 }
 
-/// A different build at the install place, seen twice HANDOVER_AFTER apart: hand over to it.
-/// Returns (first seen, hand over now).
+/// A newer build at the install place, seen twice HANDOVER_AFTER apart: hand over to it. Never to
+/// an older one, or two copies would hand over to each other for ever. Returns (first seen, now).
 fn handover(ours: Option<&str>, disk: Option<&str>, since: Option<u64>, now: u64) -> (Option<u64>, bool) {
     match disk {
-        Some(d) if Some(d) != ours => {
+        Some(d) if ours.is_none_or(|o| update::newer_build(d, o)) => {
             let s = since.unwrap_or(now);
             (Some(s), now.saturating_sub(s) >= HANDOVER_AFTER)
         }
@@ -358,7 +358,16 @@ fn open_panel(target: &EventLoopWindowTarget<Ev>, icon: Rect, monitor: Rect, pro
 
 /// One of our pages in `window`; its messages go to `to_loop`.
 fn web_view(window: &Window, html: &str, transparent: bool, init: Option<String>, to_loop: impl Fn(String) + 'static) -> Result<wry::WebView, String> {
-    let builder = wry::WebViewBuilder::new()
+    // Windows: WebView2 keeps its files next to the program unless told otherwise; in the app's
+    // folder, its helpers could still hold them while an update replaces that folder. (On Windows
+    // the context only names the folder, so it needn't outlive the view.)
+    #[cfg(windows)]
+    let mut context = wry::WebContext::new(Some(Paths::current().root.join("webview")));
+    #[cfg(windows)]
+    let builder = wry::WebViewBuilder::new_with_web_context(&mut context);
+    #[cfg(not(windows))]
+    let builder = wry::WebViewBuilder::new();
+    let builder = builder
         .with_html(html)
         .with_transparent(transparent)
         // Only our own page (WebKit names it about:blank, WebView2 a data: URL): a dropped link
@@ -575,7 +584,8 @@ fn main() {
     // Out of the app's folder (wherever it was started from): Windows can't replace it otherwise.
     let _ = std::env::set_current_dir(&p.root);
     log_to_file(&p);
-    eprintln!("openGym Server {} icon started.", env!("CARGO_PKG_VERSION"));
+    let here = std::env::current_dir().map(|d| d.display().to_string()).unwrap_or_default();
+    eprintln!("openGym Server {} icon started in {here}.", env!("CARGO_PKG_VERSION"));
     // Windows, Linux: once installed, the installed copy is the one that runs (as in the CLI).
     let q = Some(flows::installed(&p)).filter(|q| q.exe("opengym-server").exists()).unwrap_or_else(|| p.clone());
 
@@ -1039,11 +1049,15 @@ mod tests {
         assert_eq!(next_alert(b, a, true, 430), (None, false, true));
         assert_eq!(next_alert(Some(100), false, true, 130), (None, false, false));
         // Hand-over: a new build seen twice, 25 s apart.
-        assert_eq!(handover(Some("1"), Some("1"), None, 10), (None, false));
-        assert_eq!(handover(Some("1"), None, Some(5), 10), (None, false));
-        assert_eq!(handover(Some("1"), Some("2"), None, 10), (Some(10), false));
-        assert_eq!(handover(Some("1"), Some("2"), Some(10), 20), (Some(10), false));
-        assert_eq!(handover(Some("1"), Some("2"), Some(10), 35), (Some(10), true));
+        assert_eq!(handover(Some("2.0.0-1"), Some("2.0.0-1"), None, 10), (None, false));
+        assert_eq!(handover(Some("2.0.0-1"), None, Some(5), 10), (None, false));
+        assert_eq!(handover(Some("2.0.0-1"), Some("2.0.0-2"), None, 10), (Some(10), false));
+        assert_eq!(handover(Some("2.0.0-1"), Some("2.0.0-2"), Some(10), 20), (Some(10), false));
+        assert_eq!(handover(Some("2.0.0-1"), Some("2.0.0-2"), Some(10), 35), (Some(10), true));
+        // Never to an older copy: two copies would hand over to each other for ever.
+        assert_eq!(handover(Some("2.0.0-27"), Some("1.4.6-26"), Some(10), 35), (None, false));
+        // Run from source (no build.txt): the installed copy takes over.
+        assert_eq!(handover(None, Some("2.0.0-2"), Some(10), 35), (Some(10), true));
     }
 
     fn r(x: f64, y: f64, w: f64, h: f64) -> Rect {

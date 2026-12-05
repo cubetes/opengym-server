@@ -70,15 +70,18 @@ pub fn kde_dark(kdeglobals: &str) -> Option<bool> {
     Some(0.299 * r + 0.587 * g + 0.114 * b < 128.0)
 }
 
-/// GNOME: whether the top bar is light. GNOME 46+ follows the light style (portal color-scheme 2);
-/// Classic's bar is light unless the dark style is chosen. Other desktops: dark (their default).
-pub fn gnome_bar_light(desktop: &str, shell: Option<u32>, scheme: Option<u32>) -> bool {
+/// GNOME: whether the top bar is light (from gnome-shell's and Yaru's own styles). High contrast:
+/// dark. Classic: light (it forces the light style). Ubuntu: dark (Yaru keeps it dark). GNOME 45+:
+/// light with the light style (portal color-scheme 2). Other desktops: dark, their default.
+pub fn gnome_bar_light(desktop: &str, shell: Option<u32>, scheme: Option<u32>, high: bool) -> bool {
     let d = desktop.to_uppercase();
-    let follows = shell.is_some_and(|v| v >= 46); // the shell's light style, since GNOME 46
-    if d.contains("GNOME-CLASSIC") {
-        !(follows && scheme == Some(1))
+    let parts: Vec<&str> = d.split(':').collect();
+    if high {
+        false
+    } else if parts.contains(&"GNOME-CLASSIC") {
+        true
     } else {
-        d.split(':').any(|x| x == "GNOME") && follows && scheme == Some(2)
+        !parts.contains(&"UBUNTU") && parts.contains(&"GNOME") && shell.is_some_and(|v| v >= 45) && scheme == Some(2)
     }
 }
 
@@ -239,19 +242,24 @@ mod tests {
 
     #[test]
     fn gnome_top_bar() {
-        // GNOME 46+ turns its top bar light with the light style (portal color-scheme 2).
-        assert!(gnome_bar_light("GNOME", Some(46), Some(2)));
-        assert!(gnome_bar_light("ubuntu:GNOME", Some(48), Some(2)));
-        assert!(!gnome_bar_light("GNOME", Some(48), Some(0)), "default style: dark bar");
-        assert!(!gnome_bar_light("GNOME", Some(48), Some(1)));
-        assert!(!gnome_bar_light("GNOME", Some(45), Some(2)), "before 46 the bar stays dark");
-        assert!(!gnome_bar_light("GNOME", None, Some(2)), "unknown version: dark");
-        // GNOME Classic's bar is light unless the dark style is chosen (46+).
-        assert!(gnome_bar_light("GNOME-Classic:GNOME", Some(42), None));
-        assert!(gnome_bar_light("GNOME-Classic:GNOME", Some(48), Some(0)));
-        assert!(!gnome_bar_light("GNOME-Classic:GNOME", Some(48), Some(1)));
+        let light = |d: &str, v: u32, scheme: u32, high: bool| gnome_bar_light(d, Some(v), Some(scheme), high);
+        // GNOME 45+ turns its top bar light with the light style (portal color-scheme 2).
+        assert!(light("GNOME", 45, 2, false));
+        assert!(light("GNOME", 48, 2, false));
+        assert!(!light("GNOME", 48, 0, false), "default style: dark bar");
+        assert!(!light("GNOME", 48, 1, false));
+        assert!(!light("GNOME", 44, 2, false), "before 45 the bar stays dark");
+        assert!(!gnome_bar_light("GNOME", None, Some(2), false), "unknown version: dark");
+        // Ubuntu's Yaru keeps the bar dark in the light style too.
+        assert!(!light("ubuntu:GNOME", 48, 2, false));
+        // Classic forces the light style; its bar is light whatever the user's style.
+        assert!(light("GNOME-Classic:GNOME", 42, 0, false));
+        assert!(light("GNOME-Classic:GNOME", 48, 1, false));
+        // High contrast loads the shell's high-contrast style first, whose bar is dark, Classic too.
+        assert!(!light("GNOME", 48, 2, true));
+        assert!(!light("GNOME-Classic:GNOME", 48, 0, true));
         // Other desktops: their panels are dark by default and the portal speaks for apps only.
-        assert!(!gnome_bar_light("XFCE", Some(48), Some(2)));
+        assert!(!light("XFCE", 48, 2, false));
         assert_eq!(shell_major("46.2"), Some(46));
         assert_eq!(shell_major("49.beta"), Some(49));
         assert_eq!(shell_major("x"), None);

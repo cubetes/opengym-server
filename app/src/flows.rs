@@ -408,11 +408,25 @@ pub fn phone(p: &Paths, assume_yes: bool) -> Flow {
     })
 }
 
+/// Mac: the copy being run is newer than the one the login items start (a new copy dragged to
+/// another Applications folder by hand): they must start this one, or the old server keeps running.
+pub fn repoint(running: &Path, install: &Path, ours: Option<&str>, theirs: Option<&str>) -> bool {
+    running != install && ours.is_some_and(|o| theirs.is_none_or(|t| update::newer_build(o, t)))
+}
+
 pub fn upgrade(p: &Paths) -> Flow {
     let q = if update::is_staged(p) { Paths { resources: installed_resources(p), ..p.clone() } } else { installed(p) };
     let mut steps = Vec::new();
     if q.resources != p.resources {
         steps.push(app_files_step("Installing the new app files", p));
+    }
+    if Os::current() == Os::Mac && !update::is_staged(p) && !test_home() {
+        let build = |r: &Path| fs::read_to_string(r.join("build.txt")).ok().map(|b| b.trim().to_string());
+        if let Some(running) = p.resources.ancestors().nth(2)
+            && repoint(running, &p.install, build(&p.resources).as_deref(), build(&installed_resources(p)).as_deref())
+        {
+            steps.push(autostart_step(p, !autostart::has_tray_entry()));
+        }
     }
     steps.extend([restart_step("Restarting the server", &q), wait_step(&q), media_step(&q)]);
     let r = q.clone();
@@ -732,6 +746,18 @@ pub fn adopt(p: &Paths, checkout: &Path, rehearse: bool) -> Flow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_login_item_follows_a_newer_copy() {
+        let (apps, home) = (Path::new("/Applications/openGym Server.app"), Path::new("/Users/u/Applications/openGym Server.app"));
+        // Opened a newer copy than the one the login item starts: point the item at it.
+        assert!(repoint(apps, home, Some("2.0.0-27"), Some("1.4.6-14")));
+        assert!(repoint(apps, home, Some("2.0.0-27"), None), "the old copy has no build.txt");
+        // The same copy, an older one, or a run from source: leave the item alone.
+        assert!(!repoint(apps, apps, Some("2.0.0-27"), Some("1.4.6-14")));
+        assert!(!repoint(apps, home, Some("1.4.6-14"), Some("2.0.0-27")));
+        assert!(!repoint(apps, home, None, Some("2.0.0-27")));
+    }
     use crate::paths::temp;
     #[cfg(unix)]
     use crate::steps::run_in_terminal;
