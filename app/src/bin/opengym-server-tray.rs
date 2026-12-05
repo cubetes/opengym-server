@@ -715,7 +715,7 @@ fn main() {
                     });
                 }
                 // Windows has no start entry for the server itself: the tray starts it.
-                if cfg!(windows) && opened.is_none() && q.env_file().exists() {
+                if cfg!(windows) && !matches!(start, Some(Start::Setup | Start::Upgrade)) && q.env_file().exists() {
                     let q = q.clone();
                     std::thread::spawn(move || autostart::ensure_running(&q).unwrap_or_else(|e| notify(&e)));
                 }
@@ -920,8 +920,8 @@ fn main() {
                 },
             },
             "open" => open(&settings::address(&fs::read_to_string(q.env_file()).unwrap_or_default())),
-            // Its own address: the phone one once published, else this computer's.
-            "open-nutrition" => match fs::read_to_string(q.nutrition_env()).ok().and_then(|t| settings::env_value(&t, "APP_URL")) {
+            // Its own address: the phone one once published, else this computer's (set up first if needed).
+            "open-nutrition" => match fs::read_to_string(q.nutrition_env()).ok().and_then(|t| settings::env_value(&t, "APP_URL")).filter(|_| !flows::nutrition_needed(&p)) {
                 Some(url) => open(&url),
                 None => {
                     show_flow(&mut current, flows::nutrition(&p), Some(p.env_file()));

@@ -2,7 +2,7 @@
 // `run`, the supervisor the OS starts.
 use opengym_server::flows::{self, Mode};
 use opengym_server::paths::{Os, Paths};
-use opengym_server::status::{self, State};
+use opengym_server::status::{self, Nutrition, State};
 use opengym_server::steps::run_in_terminal;
 use opengym_server::{autostart, backup, cmd, settings, supervisor, update};
 use std::fs;
@@ -57,20 +57,34 @@ fn status(p: &Paths, json: bool) -> i32 {
     }
     println!(
         "{}",
-        match s.state {
-            State::Up => "openGym is running",
-            State::Partial => "openGym is partly running",
-            State::Down if running => "openGym is starting, or not answering",
-            State::Down => "openGym is not running",
+        match (&s.state, &s.problem) {
+            (State::Up, _) => "openGym is running".to_string(),
+            (State::Partial, Some(problem)) => format!("openGym is partly running: {problem}"),
+            (State::Partial, None) => "openGym is partly running".to_string(),
+            (State::Down, _) if running => "openGym is starting, or not answering".to_string(),
+            (State::Down, _) => "openGym is not running".to_string(),
         }
     );
     // The copy whose files are read, not necessarily this program (run from source: no build.txt).
     let app = s.build.as_deref().map_or_else(|| env!("CARGO_PKG_VERSION").to_string(), status::build_label);
-    println!("Version {app} · openGym {} · Unofficial server", s.version);
+    let nut = s.nutrition_version.as_deref().map_or(String::new(), |v| format!(" · openNutrition {v}"));
+    println!("Version {app} · openGym {}{nut} · Unofficial server", s.version);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
     println!("Last sync: {}", s.last_sync.map_or("never".into(), |t| status::ago(t, now)));
     println!("Last backup: {}", s.last_backup.as_deref().unwrap_or("none yet"));
     println!("Phone: {}", s.phone.as_deref().unwrap_or("off (turn it on with: opengym-server phone on)"));
+    if let Some(n) = &s.nutrition {
+        let state = match n {
+            Nutrition::Up => match &s.nutrition_address {
+                Some(a) => format!("running ({a})"),
+                None => "running".to_string(),
+            },
+            Nutrition::NotSetUp => "not set up".to_string(),
+            Nutrition::Down => "stopped".to_string(),
+            Nutrition::Held(why) => why.clone(),
+        };
+        println!("Nutrition: {state}");
+    }
     if let Some(u) = s.update {
         // The icon offers Install only once the update is downloaded and checked.
         let how = if s.update_ready { "Install it from the icon, or run" } else { "Run" };

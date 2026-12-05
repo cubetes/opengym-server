@@ -302,20 +302,38 @@ fn plan_port(cli: &Path, web: u16) -> Result<(u16, bool), String> {
 fn accounts_step(p: &Paths, f: &Shared, assume_yes: bool) -> Step {
     let (p, f) = (p.clone(), f.clone());
     Step::new("Checking for accounts", move |c| {
-        if !tailscale::accounts_exist(&p) || assume_yes || c.confirmed() {
+        if assume_yes || c.confirmed() {
+            return StepResult::Done(None);
+        }
+        let og_has = tailscale::accounts_exist(&p);
+        let nut_env = fs::read_to_string(p.nutrition_env()).ok();
+        let nut_has = nut_env.as_deref().is_some_and(|t| nutrition_accounts(&p, t));
+        if !og_has && !nut_has {
             return StepResult::Done(None);
         }
         let (cli, host) = { let g = f.lock().unwrap(); (g.cli.clone(), g.host.clone()) };
-        let port = match plan_port(&cli, env_port(&env(&p), "WEB_PORT", 8080)) {
-            Ok((port, _)) => port,
-            Err(e) => return StepResult::Failed(e),
+        let Some(s) = tailscale::json(&cli, &["serve", "status", "--json"]) else {
+            return StepResult::Failed("Couldn't read Tailscale Serve settings. Nothing was changed.".into());
         };
-        // Passkeys are tied to the address: no change, nothing to warn about.
-        if env_value(&env(&p), "ORIGIN").as_deref() == Some(https_origin(&host, port).as_str()) {
-            return done("The address stays the same");
+        let web = env_port(&env(&p), "WEB_PORT", 8080);
+        let og_port = our_serve_port(&s, web).or_else(|| serve_port(&s));
+        if og_has && og_port.is_none() {
+            return StepResult::Failed("Tailscale Serve already uses ports 443, 8443 and 10000 here. Nothing was changed.".into());
         }
-        let apps = if p.nutrition_env().exists() { " in openGym and openNutrition" } else { "" };
-        StepResult::NeedsUser { message: format!("Passkeys made so far stop working{apps}; you will need to sign up again."), action: "Continue anyway".into() }
+        // Passkeys are tied to the address: no change, nothing to warn about.
+        let og_moves = og_has && og_port.is_some_and(|port| env_value(&env(&p), "ORIGIN").as_deref() != Some(https_origin(&host, port).as_str()));
+        let nut_moves = nut_has
+            && nut_env.as_deref().and_then(nutrition_ports).is_some_and(|(app, _)| {
+                let port = our_serve_port(&s, app).or_else(|| [443, 8443, 10000].into_iter().find(|pt| s["TCP"].get(pt.to_string()).is_none() && Some(*pt) != og_port));
+                port.is_some_and(|pt| env_value(nut_env.as_deref().unwrap_or_default(), "APP_URL").as_deref() != Some(https_origin(&host, pt).as_str()))
+            });
+        let message = match (og_moves, nut_moves) {
+            (false, false) => return done("The address stays the same"),
+            (true, true) => "Passkeys made so far stop working in openGym and openNutrition; you will need to sign up again.",
+            (true, false) => "Passkeys made so far stop working; you will need to sign up again.",
+            (false, true) => "openNutrition's passkeys made so far stop working; its passwords keep working.",
+        };
+        StepResult::NeedsUser { message: message.into(), action: "Continue anyway".into() }
     })
 }
 
@@ -400,7 +418,7 @@ pub fn phone_steps(p: &Paths, assume_yes: bool, find: Find) -> Vec<Step> {
     let f = Shared::default();
     let mut steps = vec![finding_step(p, &f, find), signed_in_step(&f), accounts_step(p, &f, assume_yes), publishing_step(p, &f), saving_step(p, &f)];
     if p.nutrition_env().exists() {
-        steps.extend([nutrition_publish_step(p, &f, assume_yes), nutrition_address_step(p, &f)]);
+        steps.extend([nutrition_publish_step(p, &f), nutrition_address_step(p, &f)]);
     }
     steps.extend([restart_step("Restarting the server", p), address_step(p)]);
     steps
@@ -454,13 +472,16 @@ pub(crate) fn pg_tool(p: &Paths, text: &str, tool: &str, args: &[&str]) -> Resul
 }
 
 /// A new PostgreSQL data folder, owned by openNutrition's database user.
+/// Built into `pg.partial` first so the supervisor never starts PostgreSQL mid-initdb.
 fn init_database(p: &Paths, text: &str) -> Result<(), String> {
     let data = p.nutrition().join("pg");
     if data.join("PG_VERSION").exists() {
         return Ok(());
     }
+    let partial = p.nutrition().join("pg.partial");
     // initdb wants an empty folder: a failed earlier try leaves one behind.
     let _ = fs::remove_dir_all(&data);
+    let _ = fs::remove_dir_all(&partial);
     let pw = p.nutrition().join(".pwfile");
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
@@ -469,16 +490,22 @@ fn init_database(p: &Paths, text: &str) -> Result<(), String> {
     io::Write::write_all(&mut o.open(&pw).map_err(|e| e.to_string())?, format!("{}\n", nutrition_password(text)).as_bytes()).map_err(|e| e.to_string())?;
     let out = std::process::Command::new(p.postgres("initdb"))
         .arg("-D")
-        .arg(&data)
+        .arg(&partial)
         .arg(format!("--pwfile={}", pw.display()))
         .args(["-U", "opennutrition", "-A", "scram-sha-256", "-E", "UTF8", "--locale=C"])
         .stdin(std::process::Stdio::null())
         .output();
     let _ = fs::remove_file(&pw);
     match out {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!("Couldn't create the food database: {}", String::from_utf8_lossy(&o.stderr).trim())),
-        Err(e) => Err(format!("Couldn't run initdb: {e}")),
+        Ok(o) if o.status.success() => fs::rename(&partial, &data).map_err(|e| format!("Couldn't move the food database into place: {e}")),
+        Ok(o) => {
+            let _ = fs::remove_dir_all(&partial);
+            Err(format!("Couldn't create the food database: {}", String::from_utf8_lossy(&o.stderr).trim()))
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&partial);
+            Err(format!("Couldn't run initdb: {e}"))
+        }
     }
 }
 
@@ -512,10 +539,10 @@ fn plan_nutrition_port(s: &serde_json::Value, app: u16) -> Option<(u16, bool)> {
     our_serve_port(s, app).map(|port| (port, true)).or_else(|| serve_port(s).map(|port| (port, false)))
 }
 
-fn nutrition_publish_step(p: &Paths, f: &Shared, assume_yes: bool) -> Step {
+fn nutrition_publish_step(p: &Paths, f: &Shared) -> Step {
     let (p, f) = (p.clone(), f.clone());
-    Step::new("Publishing openNutrition on your Tailscale network", move |c| {
-        let (cli, host) = { let g = f.lock().unwrap(); (g.cli.clone(), g.host.clone()) };
+    Step::new("Publishing openNutrition on your Tailscale network", move |_| {
+        let cli = f.lock().unwrap().cli.clone();
         let Ok(text) = fs::read_to_string(p.nutrition_env()) else { return StepResult::Failed("openNutrition has no settings yet.".into()) };
         let Some((app, _)) = nutrition_ports(&text) else {
             return StepResult::Failed("openNutrition has no settings yet.".into());
@@ -527,11 +554,6 @@ fn nutrition_publish_step(p: &Paths, f: &Shared, assume_yes: bool) -> Step {
             f.lock().unwrap().nutrition_port = 0;
             return done("No phone address for openNutrition: Tailscale Serve already uses ports 443, 8443 and 10000 here. openGym is unchanged.");
         };
-        // Its passkeys are tied to its address: asked before anything changes, as for openGym.
-        let moves = env_value(&text, "APP_URL").as_deref() != Some(https_origin(&host, port).as_str());
-        if moves && !assume_yes && !c.confirmed() && nutrition_accounts(&p, &text) {
-            return StepResult::NeedsUser { message: "openNutrition's passkeys made so far stop working; its passwords keep working.".into(), action: "Continue anyway".into() };
-        }
         if !ours {
             let _ = crate::cmd::capture(&cli, &["serve", "--bg", &format!("--https={port}"), &format!("http://127.0.0.1:{app}")], Duration::from_secs(30));
             if tailscale::json(&cli, &["serve", "status", "--json"]).as_ref().and_then(|s| our_serve_port(s, app)) != Some(port) {
@@ -599,7 +621,12 @@ fn food_database_step(p: &Paths) -> Step {
             Ok(t) => t,
             Err(e) => return StepResult::Failed(e),
         };
-        // The supervisor starts PostgreSQL once its folder exists.
+        // The supervisor starts PostgreSQL once its folder exists (or start the server if stopped).
+        if !autostart::is_running(&p)
+            && let Err(e) = autostart::start(&p)
+        {
+            return StepResult::Failed(e);
+        }
         let port = nutrition_ports(&text).map_or(0, |(_, pg)| pg);
         let t = Instant::now();
         while !crate::supervisor::port_answers(port) {
@@ -635,8 +662,7 @@ pub fn nutrition_steps(p: &Paths, find: Find) -> Vec<Step> {
     let mut steps = vec![nutrition_settings_step(p)];
     let phone = env_value(&env(p), "ORIGIN").is_some_and(|o| o.starts_with("https://"));
     if phone {
-        // Before the database exists: no accounts yet, nothing to warn about.
-        steps.extend([finding_step(p, &f, find), signed_in_step(&f), nutrition_publish_step(p, &f, true), nutrition_address_step(p, &f)]);
+        steps.extend([finding_step(p, &f, find), signed_in_step(&f), nutrition_publish_step(p, &f), nutrition_address_step(p, &f)]);
     }
     steps.extend([food_database_step(p), nutrition_wait_step(p)]);
     if phone {
@@ -1462,6 +1488,60 @@ mod tests {
         // Tailscale says ours is still there after "off": the step fails with the command to run.
         fs::remove_file(p.root.join("calls")).unwrap();
         assert_eq!(run(fake_cli(&p.root, &serve_json(true), &serve_json(true))), 1);
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phone_warns_once_for_nutrition_before_changing_opengym() {
+        let p = temp("flow-phone-nutrition");
+        fs::write(p.env_file(), crate::settings::default_env(3001, 8081)).unwrap();
+        fs::create_dir_all(p.data()).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.nutrition().join("catalogue-loaded"), "").unwrap();
+        fs::write(p.nutrition_env(), crate::settings::nutrition_env(3100, 5433, "pw", "http://127.0.0.1:3100", "http://127.0.0.1:8081", "", &p.nutrition().join("uploads"), "3.0.0")).unwrap();
+        let after = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"10000":{"HTTPS":true}},"Web":{"m.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"m.t.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}},"m.t.ts.net:10000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3100"}}}}}"#;
+        let cli = fake_cli(&p.root, &serve_json(false), after);
+        let system = ["Restarting the server", "Checking the address answers"];
+        let make = || {
+            let c = cli.clone();
+            Flow::new("Phone access", fake(phone_steps(&p, false, Box::new(move || Some(c.clone()))), &system), &p.root)
+        };
+        // Only openNutrition has accounts: warns before changing openGym.
+        let only_nut = make();
+        assert_eq!(run_in_terminal(&only_nut, false), 1);
+        assert_eq!(kinds(&only_nut)[..4], ["done", "done", "needs_user", "waiting"]);
+        assert!(matches!(&only_nut.state().steps[2].state, StepState::NeedsUser { message, .. } if message.contains("openNutrition's passkeys")));
+        assert!(!calls(&p.root).contains("--bg"), "nothing may change before confirmation:\n{}", calls(&p.root));
+        assert!(env(&p).contains("ORIGIN=http://localhost:8081"));
+        // Both have accounts: one confirmation at accounts_step publishes both with no second prompt.
+        fs::write(p.data().join("db.json"), r#"{"users":[{"id":"a"}]}"#).unwrap();
+        let both = make();
+        both.run_from(0);
+        assert!(matches!(&both.state().steps[2].state, StepState::NeedsUser { message, .. } if message.contains("openGym and openNutrition")));
+        both.confirm();
+        assert!(both.state().finished, "{:?}", both.state().steps);
+        assert_eq!(env_value(&env(&p), "ORIGIN").as_deref(), Some("https://m.t.ts.net:8443"));
+        assert_eq!(env_value(&fs::read_to_string(p.nutrition_env()).unwrap(), "APP_URL").as_deref(), Some("https://m.t.ts.net:10000"));
+        fs::remove_dir_all(&p.root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_removes_both_serve_entries() {
+        let p = temp("flow-uninstall-both");
+        fs::write(p.env_file(), crate::settings::default_env(3001, 8081)).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.nutrition_env(), crate::settings::nutrition_env(3100, 5433, "pw", "https://m.t.ts.net:10000", "http://127.0.0.1:8081", "https://m.t.ts.net:8443", &p.nutrition().join("uploads"), "3.0.0")).unwrap();
+        let both = r#"{"TCP":{"443":{"HTTPS":true},"8443":{"HTTPS":true},"10000":{"HTTPS":true}},"Web":{"m.t.ts.net:443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8080"}}},"m.t.ts.net:8443":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:8081"}}},"m.t.ts.net:10000":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:3100"}}}}}"#;
+        let cli = fake_cli(&p.root, both, &serve_json(false));
+        let system = ["Stopping the server", "Removing the start entries", "Removing the app"];
+        let f = Flow::new("Uninstall", fake(uninstall_steps(&p, Box::new(move || Some(cli.clone()))), &system), &p.root);
+        assert_eq!(run_in_terminal(&f, true), 0);
+        let c = calls(&p.root);
+        assert!(c.contains("serve --https=8443 off\n"), "{c}");
+        assert!(c.contains("serve --https=10000 off\n"), "{c}");
+        assert!(!c.contains("--https=443"), "someone else's entry was touched:\n{c}");
         fs::remove_dir_all(&p.root).unwrap();
     }
 }

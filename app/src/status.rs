@@ -74,7 +74,9 @@ fn nutrition(p: &Paths) -> (Option<Nutrition>, Option<String>) {
     if !p.nutrition().join("catalogue-loaded").exists() {
         return (Some(Nutrition::NotSetUp), address);
     }
-    if let Ok(why) = fs::read_to_string(p.nutrition().join("held")) {
+    if !backup::nutrition_version(p).1
+        && let Ok(why) = fs::read_to_string(p.nutrition().join("held"))
+    {
         return (Some(Nutrition::Held(why.trim().to_string())), address);
     }
     let port = text.as_deref().and_then(crate::settings::nutrition_ports).map_or(0, |(app, _)| app);
@@ -238,6 +240,22 @@ mod tests {
         assert_eq!(with_nutrition(State::Up, None, Some(&Nutrition::Held("Waiting for a backup".into()))), (State::Partial, Some("Waiting for a backup".into())));
         // openGym's own trouble is named first.
         assert_eq!(with_nutrition(State::Down, None, Some(&Nutrition::Down)), (State::Down, None));
+    }
+
+    #[test]
+    fn stale_held_ignored_when_version_matches() {
+        let p = temp("stale-held");
+        fs::create_dir_all(&p.resources).unwrap();
+        fs::create_dir_all(p.nutrition()).unwrap();
+        fs::write(p.resources.join("NUTRITION_VERSION"), "0.3.0\n").unwrap();
+        fs::write(p.nutrition().join("catalogue-loaded"), "").unwrap();
+        fs::write(p.nutrition().join("held"), "Waiting for a backup\n").unwrap();
+        fs::write(p.nutrition().join("version"), "0.2.0\n").unwrap();
+        assert_eq!(nutrition(&p).0, Some(Nutrition::Held("Waiting for a backup".into())));
+        // Rolled back to the matching version: stale held marker no longer hides status.
+        fs::write(p.nutrition().join("version"), "0.3.0\n").unwrap();
+        assert!(!matches!(nutrition(&p).0, Some(Nutrition::Held(_))));
+        fs::remove_dir_all(&p.root).unwrap();
     }
 
     #[test]
