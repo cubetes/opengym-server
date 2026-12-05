@@ -9,6 +9,9 @@ What changed in each release of openGym Server, newest first.
 - Better: the daily backup now saves your food log too, and openNutrition is backed up before every update.
 - New: runs openNutrition 0.3.0.
 
+## 2.0.2
+- Fixed: the panel opens the moment you click the icon. It used to take a second or more.
+
 ## 2.0.1
 - New: after an update, a short "What's new" note like this one.
 - Better: the release page and this note now say the same thing.
