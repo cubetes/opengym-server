@@ -91,7 +91,10 @@ for t in postgres initdb pg_ctl pg_dump pg_restore psql; do cp "$PG/bin/$t$EXE" 
 (cd "$PG" && find lib share \( -type f -o -type l \) | grep -v -i -E 'llvm|bitcode|python|\.a$|\.lib$') | while read -r f; do
     mkdir -p "$R/postgres/$(dirname "$f")" && cp -P "$PG/$f" "$R/postgres/$f"
 done
+# PostgreSQL's licence and those of the libraries it ships with (OpenSSL, ICU, zstd, ...).
 cp "$PG/LICENSE" "$R/postgres/LICENSE"
+[ -d "$PG/dependency-notices" ] || fail "this PostgreSQL has no dependency-notices."
+cp -R "$PG/dependency-notices" "$R/postgres/dependency-notices"
 cp -R "$NUT/server" "$R/server/nutrition"
 cp "$NUT/catalogue.dump" "$R/nutrition-catalogue.dump"
 cp "$NUT/VERSION" "$R/NUTRITION_VERSION"

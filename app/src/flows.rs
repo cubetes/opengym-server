@@ -400,7 +400,7 @@ pub fn phone_steps(p: &Paths, assume_yes: bool, find: Find) -> Vec<Step> {
     let f = Shared::default();
     let mut steps = vec![finding_step(p, &f, find), signed_in_step(&f), accounts_step(p, &f, assume_yes), publishing_step(p, &f), saving_step(p, &f)];
     if p.nutrition_env().exists() {
-        steps.extend([nutrition_publish_step(p, &f), nutrition_address_step(p, &f)]);
+        steps.extend([nutrition_publish_step(p, &f, assume_yes), nutrition_address_step(p, &f)]);
     }
     steps.extend([restart_step("Restarting the server", p), address_step(p)]);
     steps
@@ -512,11 +512,12 @@ fn plan_nutrition_port(s: &serde_json::Value, app: u16) -> Option<(u16, bool)> {
     our_serve_port(s, app).map(|port| (port, true)).or_else(|| serve_port(s).map(|port| (port, false)))
 }
 
-fn nutrition_publish_step(p: &Paths, f: &Shared) -> Step {
+fn nutrition_publish_step(p: &Paths, f: &Shared, assume_yes: bool) -> Step {
     let (p, f) = (p.clone(), f.clone());
-    Step::new("Publishing openNutrition on your Tailscale network", move |_| {
-        let cli = f.lock().unwrap().cli.clone();
-        let Some((app, _)) = fs::read_to_string(p.nutrition_env()).ok().and_then(|t| nutrition_ports(&t)) else {
+    Step::new("Publishing openNutrition on your Tailscale network", move |c| {
+        let (cli, host) = { let g = f.lock().unwrap(); (g.cli.clone(), g.host.clone()) };
+        let Ok(text) = fs::read_to_string(p.nutrition_env()) else { return StepResult::Failed("openNutrition has no settings yet.".into()) };
+        let Some((app, _)) = nutrition_ports(&text) else {
             return StepResult::Failed("openNutrition has no settings yet.".into());
         };
         let Some(s) = tailscale::json(&cli, &["serve", "status", "--json"]) else {
@@ -526,6 +527,11 @@ fn nutrition_publish_step(p: &Paths, f: &Shared) -> Step {
             f.lock().unwrap().nutrition_port = 0;
             return done("No phone address for openNutrition: Tailscale Serve already uses ports 443, 8443 and 10000 here. openGym is unchanged.");
         };
+        // Its passkeys are tied to its address: asked before anything changes, as for openGym.
+        let moves = env_value(&text, "APP_URL").as_deref() != Some(https_origin(&host, port).as_str());
+        if moves && !assume_yes && !c.confirmed() && nutrition_accounts(&p, &text) {
+            return StepResult::NeedsUser { message: "openNutrition's passkeys made so far stop working; its passwords keep working.".into(), action: "Continue anyway".into() };
+        }
         if !ours {
             let _ = crate::cmd::capture(&cli, &["serve", "--bg", &format!("--https={port}"), &format!("http://127.0.0.1:{app}")], Duration::from_secs(30));
             if tailscale::json(&cli, &["serve", "status", "--json"]).as_ref().and_then(|s| our_serve_port(s, app)) != Some(port) {
@@ -535,6 +541,14 @@ fn nutrition_publish_step(p: &Paths, f: &Shared) -> Step {
         f.lock().unwrap().nutrition_port = port;
         done(format!("Port {port}"))
     })
+}
+
+/// openNutrition has accounts (its database answers and has users); unknown counts as yes.
+fn nutrition_accounts(p: &Paths, text: &str) -> bool {
+    if !p.nutrition().join("catalogue-loaded").exists() {
+        return false;
+    }
+    pg_tool(p, text, "psql", &["-d", "opennutrition", "-qAt", "-c", "select count(*) from users"]).map_or(true, |n| n.trim() != "0")
 }
 
 /// openNutrition's own address (its passkeys are bound to it) and openGym's, which may read its summary.
@@ -621,7 +635,8 @@ pub fn nutrition_steps(p: &Paths, find: Find) -> Vec<Step> {
     let mut steps = vec![nutrition_settings_step(p)];
     let phone = env_value(&env(p), "ORIGIN").is_some_and(|o| o.starts_with("https://"));
     if phone {
-        steps.extend([finding_step(p, &f, find), signed_in_step(&f), nutrition_publish_step(p, &f), nutrition_address_step(p, &f)]);
+        // Before the database exists: no accounts yet, nothing to warn about.
+        steps.extend([finding_step(p, &f, find), signed_in_step(&f), nutrition_publish_step(p, &f, true), nutrition_address_step(p, &f)]);
     }
     steps.extend([food_database_step(p), nutrition_wait_step(p)]);
     if phone {
