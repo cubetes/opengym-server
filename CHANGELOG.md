@@ -2,6 +2,9 @@
 
 What changed in each release of openGym Server, newest first.
 
+## 3.0.2
+- New: runs openNutrition 0.3.2.
+
 ## 3.0.1
 - New: runs openNutrition 0.3.1.
 
