@@ -6,7 +6,7 @@ use opengym_server::paths::Paths;
 use opengym_server::status::{self, State, Status};
 use opengym_server::steps::{Flow, FlowState, StepState};
 use opengym_server::tailscale::{self, PhoneStatus};
-use opengym_server::{autostart, cmd, flows, media, news, page, panel, settings, update};
+use opengym_server::{autostart, cmd, coach_runtime, flows, media, news, page, panel, settings, update};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,8 +243,11 @@ enum Ev {
     Panel(String),
     /// The panel's fade-out is over (or the page didn't answer): drop it.
     PanelGone,
-    /// A message from the settings page: "ready", "size:<px>", "save:<changes>", "admin", "file" or "close".
+    /// A message from the settings page: "ready", "size:<px>", "save:<changes>", "admin", "file",
+    /// "file-nutrition", "coach-runtime-install", "coach-runtime-remove" or "close".
     Settings(String),
+    CoachRuntimeProgress(String),
+    CoachRuntimeDone(Result<String, String>),
     /// A while after a panel or settings window opened: if its page never drew, the web view is broken.
     NoReady(tao::window::WindowId),
     /// A start or restart the panel, menu or settings asked for has returned (with what went wrong).
@@ -455,6 +458,7 @@ fn open_settings(target: &EventLoopWindowTarget<Ev>, monitor: Rect, proxy: &Even
 fn settings_state(q: &Paths) -> serde_json::Value {
     let mut state = settings::form_state(&fs::read_to_string(q.env_file()).unwrap_or_default());
     state["nutrition"] = fs::read_to_string(q.nutrition_env()).ok().map(|t| settings::nutrition_form_state(&t)).unwrap_or(serde_json::Value::Null);
+    state["coachRuntime"] = serde_json::to_value(coach_runtime::status(q)).expect("runtime state is JSON");
     state
 }
 
@@ -683,6 +687,7 @@ fn main() {
     let mut settings_win: Option<SettingsWin> = None;
     // A save's restart is running: its end goes to the settings page.
     let mut saving = false;
+    let mut runtime_busy = false;
     // The icon has no menu bar, but a Mac text field only copies and pastes through one (Cmd+C/V),
     // and Cmd+W closes the settings window through it. Set once the app exists (Init).
     #[cfg(target_os = "macos")]
@@ -885,6 +890,36 @@ fn main() {
                         notify(&format!("Couldn't open the nutrition settings file: {e}"));
                     }
                 }
+                "coach-runtime-install" | "coach-runtime-remove" if !runtime_busy && !saving => {
+                    runtime_busy = true;
+                    let install = m == "coach-runtime-install";
+                    let (q, proxy) = (q.clone(), proxy.clone());
+                    std::thread::spawn(move || {
+                        let res = if install {
+                            coach_runtime::install(&q, &mut |msg| {
+                                let _ = proxy.send_event(Ev::CoachRuntimeProgress(msg));
+                            })
+                            .and_then(|ver| {
+                                if autostart::is_running(&q) {
+                                    autostart::restart(&q).map_err(|e| format!("Installed v{ver}, but restarting the server failed: {e}"))?;
+                                    Ok(format!("Claude Code runtime v{ver} installed. Server restarted."))
+                                } else {
+                                    Ok(format!("Claude Code runtime v{ver} installed."))
+                                }
+                            })
+                        } else {
+                            coach_runtime::remove(&q).and_then(|()| {
+                                if autostart::is_running(&q) {
+                                    autostart::restart(&q).map_err(|e| format!("Removed runtime, but restarting the server failed: {e}"))?;
+                                    Ok("Claude Code runtime removed. Server restarted.".into())
+                                } else {
+                                    Ok("Claude Code runtime removed.".into())
+                                }
+                            })
+                        };
+                        let _ = proxy.send_event(Ev::CoachRuntimeDone(res));
+                    });
+                }
                 s if s.starts_with("size:") => {
                     let h = s["size:".len()..].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0);
                     if let (Some(w), Some(h)) = (settings_win.as_mut(), h) {
@@ -919,6 +954,21 @@ fn main() {
             Event::WindowEvent { window_id, event: WindowEvent::Focused(false), .. } if !ci_panel => {
                 if let Some(w) = panel_win.as_mut().filter(|w| w.window.id() == window_id) {
                     leave(w, &proxy);
+                }
+            }
+            Event::UserEvent(Ev::CoachRuntimeProgress(msg)) => {
+                if let Some(w) = &settings_win {
+                    let _ = w.view.evaluate_script(&format!("coachRuntimeProgress({})", serde_json::json!(msg)));
+                }
+            }
+            Event::UserEvent(Ev::CoachRuntimeDone(res)) => {
+                runtime_busy = false;
+                if let Some(w) = &settings_win {
+                    let payload = match res {
+                        Ok(msg) => serde_json::json!({ "ok": true, "message": msg, "state": settings_state(&q) }),
+                        Err(msg) => serde_json::json!({ "ok": false, "message": msg, "state": settings_state(&q) }),
+                    };
+                    let _ = w.view.evaluate_script(&format!("coachRuntimeDone({payload})"));
                 }
             }
             Event::UserEvent(Ev::Done(error)) => {

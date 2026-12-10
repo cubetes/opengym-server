@@ -81,6 +81,7 @@ opengym-server start | stop | restart
 opengym-server logs [-f]
 opengym-server backup
 opengym-server phone on [--yes]
+opengym-server coach-runtime install | remove | status
 opengym-server update
 opengym-server uninstall [--yes]
 opengym-server open

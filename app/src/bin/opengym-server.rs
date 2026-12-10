@@ -1,5 +1,6 @@
 // The command line: set-up, status, start/stop, logs, backups, phone access, update, uninstall, and
 // `run`, the supervisor the OS starts.
+use opengym_server::coach_runtime::{self, RuntimeState};
 use opengym_server::flows::{self, Mode};
 use opengym_server::paths::{Os, Paths};
 use opengym_server::status::{self, Nutrition, State};
@@ -19,6 +20,7 @@ const HELP: &str = "openGym Server (unofficial): runs openGym and openNutrition 
   opengym-server backup              make today's copy of your data now
   opengym-server restore-nutrition <file>.dump   put openNutrition's database back from a backup
   opengym-server phone on [--yes]    phone access through Tailscale Serve
+  opengym-server coach-runtime install | remove | status   optional Claude Code AI Coach runtime
   opengym-server update              install the newest release (or, after new app files are in place, restart onto them);
                                      on Windows it continues in a window of its own
   opengym-server uninstall [--yes]   stop, remove start entries and phone access; keeps your data
@@ -150,6 +152,52 @@ fn backup_now(p: &Paths) -> i32 {
         }
     }
     0
+}
+
+fn coach_runtime_cmd(p: &Paths, sub: &str) -> i32 {
+    match sub {
+        "status" => {
+            match coach_runtime::status(p) {
+                RuntimeState::Unsupported { reason } => println!("{reason}"),
+                RuntimeState::Unavailable => println!("This build has no Claude Code runtime manifest."),
+                RuntimeState::NotInstalled { wanted } => println!("Claude Code runtime is not installed (v{wanted} available). Run: opengym-server coach-runtime install"),
+                RuntimeState::Installed { version } => println!("Claude Code runtime v{version} is installed."),
+                RuntimeState::UpdateAvailable { installed, wanted } => {
+                    println!("Claude Code runtime v{installed} is installed (v{wanted} available). Run: opengym-server coach-runtime install");
+                }
+            }
+            0
+        }
+        "install" => match coach_runtime::install(p, &mut |msg| println!("{msg}")) {
+            Ok(ver) => {
+                if autostart::is_running(p) {
+                    if let Err(e) = autostart::restart(p) {
+                        eprintln!("Claude Code runtime v{ver} installed, but restarting the server failed: {e}");
+                        return 1;
+                    }
+                    println!("Claude Code runtime v{ver} is installed, and the server restarted.");
+                } else {
+                    println!("Claude Code runtime v{ver} is installed.");
+                }
+                0
+            }
+            Err(e) => fail(&e),
+        },
+        "remove" => match coach_runtime::remove(p) {
+            Ok(()) => {
+                if autostart::is_running(p)
+                    && let Err(e) = autostart::restart(p)
+                {
+                    eprintln!("Claude Code runtime removed, but restarting the server failed: {e}");
+                    return 1;
+                }
+                println!("Claude Code runtime removed.");
+                0
+            }
+            Err(e) => fail(&e),
+        },
+        _ => usage(),
+    }
 }
 
 fn open(p: &Paths) -> i32 {
@@ -374,6 +422,7 @@ fn main() {
         ["backup"] => backup_now(&q),
         ["restore-nutrition", file] => said(backup::restore_nutrition(&q, Path::new(file)), "openNutrition's database is back from the backup, and the server is running again."),
         ["phone", "on", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::phone(&q, y), y)),
+        ["coach-runtime", sub @ ("status" | "install" | "remove")] => coach_runtime_cmd(&q, sub),
         ["update", flags @ ..] => update(&p, flags),
         ["uninstall", rest @ ..] => yes(rest).map_or_else(usage, |y| run_in_terminal(&flows::uninstall(&q), y)),
         ["open"] => open(&q),

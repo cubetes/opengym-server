@@ -1,6 +1,7 @@
 pub mod autostart;
 pub mod backup;
 pub mod cmd;
+pub mod coach_runtime;
 pub mod flows;
 pub mod media;
 pub mod news;

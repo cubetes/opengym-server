@@ -380,7 +380,7 @@ fn run_with(p: &Paths, no_env_pause: Duration) -> i32 {
             "api.log",
             server.join("api"),
             env_arg(&[Path::new("--require"), &server.join("bind-local.cjs"), Path::new("server.js")]),
-            vec![("DATA_DIR", p.data()), ("NODE_ENV", "production".into())],
+            vec![("DATA_DIR", p.data()), ("NODE_ENV", "production".into()), ("OPENGYM_COACH_RUNTIME", p.coach_runtime())],
             crate::settings::env_port(&text, "PORT", 3000),
         ),
         // The media are downloaded into the data folder, not shipped (their licence).

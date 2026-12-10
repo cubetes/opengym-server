@@ -68,6 +68,7 @@ for b in $BINS; do cp "$REPO/app/target/release/$b$EXE" "$B/"; done
 cp -R "$PREP/server" "$R/server"
 cp "$REPO/server/web.mjs" "$REPO/server/bind-local.cjs" "$R/server/"
 cp "$PREP/media-source.txt" "$PREP/SOURCE.txt" "$PREP/LICENSE" "$PREP/NOTICE.md" "$R/"
+[ ! -f "$PREP/claude-runtime.json" ] || cp "$PREP/claude-runtime.json" "$R/"
 printf '%s-%s\n' "$APP_VERSION" "$N" > "$R/build.txt"
 if [ "$TARGET" = windows-x64 ]; then
     NODE="$R/node/node.exe"

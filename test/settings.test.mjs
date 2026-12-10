@@ -46,11 +46,11 @@ test('every control has a label, and its help is read with it', () => {
 })
 
 test('every message the tray handles is sent, and the tray\'s calls exist', () => {
-  for (const m of ['ready', 'close', 'admin', 'file', 'file-nutrition']) assert.match(script, new RegExp(`['"]${m}['"]`), `never sends ${m}`)
+  for (const m of ['ready', 'close', 'admin', 'file', 'file-nutrition', 'coach-runtime-install', 'coach-runtime-remove']) assert.match(script, new RegExp(`['"]${m}['"]`), `never sends ${m}`)
   assert.match(script, /send\('save:' \+ JSON\.stringify\(/)
   assert.match(script, /const h = Math\.ceil\(\$\('page'\)\.offsetHeight\)/)
   assert.match(script, /send\('size:' \+ h\)/)
-  for (const f of ['render', 'saved', 'requestClose']) assert.match(script, new RegExp(`window\\.${f} = function`))
+  for (const f of ['render', 'saved', 'requestClose', 'coachRuntimeProgress', 'coachRuntimeDone']) assert.match(script, new RegExp(`window\\.${f} = function`))
 })
 
 test('saving asks first; only the question\'s own button sends the save', () => {

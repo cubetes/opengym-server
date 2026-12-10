@@ -2,6 +2,9 @@
 
 What changed in each release of openGym Server, newest first.
 
+## 3.1.0
+- New: install the optional Claude Code runtime for AI Coach on demand, from Settings or `opengym-server coach-runtime install`.
+
 ## 3.0.2
 - New: runs openNutrition 0.3.2.
 

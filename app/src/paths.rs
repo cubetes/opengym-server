@@ -43,6 +43,14 @@ impl Paths {
     pub fn media(&self) -> PathBuf {
         self.root.join("exercise-media")
     }
+    /// Optional Claude Code runtime (sibling of `data/`, so daily backups never copy it).
+    pub fn coach_runtime(&self) -> PathBuf {
+        self.root.join("coach-runtime")
+    }
+    /// Manifest of the Claude Code runtime matching this openGym build.
+    pub fn claude_runtime_manifest(&self) -> PathBuf {
+        self.resources.join("claude-runtime.json")
+    }
     pub fn node(&self) -> PathBuf {
         if cfg!(windows) { self.resources.join("node").join("node.exe") } else { self.resources.join("node").join("bin").join("node") }
     }
@@ -156,6 +164,8 @@ mod tests {
         assert_eq!(p.nutrition_env(), p.root.join("nutrition.env"));
         assert_eq!(p.nutrition_server(), p.resources.join("server").join("nutrition"));
         assert_eq!(p.catalogue(), p.resources.join("nutrition-catalogue.dump"));
+        assert_eq!(p.coach_runtime(), p.root.join("coach-runtime"));
+        assert_eq!(p.claude_runtime_manifest(), p.resources.join("claude-runtime.json"));
         assert_eq!(p.postgres("pg_dump"), p.resources.join("postgres").join("bin").join(format!("pg_dump{}", std::env::consts::EXE_SUFFIX)));
     }
 

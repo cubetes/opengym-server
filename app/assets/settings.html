@@ -79,6 +79,7 @@ section { display: flex; flex-direction: column; gap: 6px; }
 h2 { margin: 0 0 0 12px; font-size: 12px; font-weight: 600; color: var(--fg2); }
 .group { background: var(--card); border: .5px solid var(--edge); border-radius: 10px; }
 .row { display: flex; align-items: center; gap: 12px; padding: 8px 12px; min-height: 40px; }
+.row[hidden], button[hidden] { display: none; }
 .row + .row { border-top: .5px solid var(--line); }
 .row.stack { flex-direction: column; align-items: stretch; gap: 6px; }
 .text { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
@@ -302,6 +303,14 @@ html.confirming .confirm, html.discarding .discard { display: flex; animation: s
               </div>
               <input type="checkbox" role="switch" id="COACH_DISABLED" aria-describedby="COACH_DISABLED-help">
             </div>
+            <div class="row" id="coach-runtime-row" hidden>
+              <div class="text">
+                <span class="label">Claude Code runtime</span>
+                <p class="help" id="coach-runtime-help"></p>
+              </div>
+              <button type="button" class="small" id="coach-runtime-install" data-action="coach-runtime-install"></button>
+              <button type="button" class="small" id="coach-runtime-remove" data-action="coach-runtime-remove" hidden>Remove</button>
+            </div>
             <div class="row">
               <div class="text">
                 <label for="AUDIT_LOG">Activity log</label>
@@ -518,6 +527,7 @@ let base = null
 let nutBase = null
 let activeTab = 'gym'
 let saving = false
+let runtimeBusy = false
 
 const nutId = (k) => (k === 'SESSION_DAYS' ? 'NUT_SESSION_DAYS' : k)
 
@@ -621,6 +631,8 @@ function update() {
   $('dirty-gym').classList.toggle('show', gymDirty)
   $('dirty-nutrition').classList.toggle('show', nutDirty)
   $('save').disabled = saving || badGym || badNut || (!gymDirty && !nutDirty)
+  $('coach-runtime-install').disabled = runtimeBusy || saving
+  $('coach-runtime-remove').disabled = runtimeBusy || saving
   $('coach-spark').classList.toggle('on', $('COACH_DISABLED').checked)
   const log = $('AUDIT_LOG').checked
   document.querySelectorAll('[data-needs=AUDIT_LOG]').forEach((row) => {
@@ -649,6 +661,37 @@ function mode(m) {
 let sent = 0
 function size() { const h = Math.ceil($('page').offsetHeight); if (base && h !== sent) { sent = h; send('size:' + h) } }
 
+function renderRuntime(rt) {
+  const row = $('coach-runtime-row')
+  const help = $('coach-runtime-help')
+  const installBtn = $('coach-runtime-install')
+  const removeBtn = $('coach-runtime-remove')
+  if (!rt || rt.state === 'unavailable') {
+    row.hidden = true
+    return
+  }
+  row.hidden = false
+  if (rt.state === 'unsupported') {
+    help.textContent = rt.reason
+    installBtn.hidden = true
+    removeBtn.hidden = true
+  } else if (rt.state === 'not-installed') {
+    help.textContent = 'Not installed. Only needed for Claude Code (Anthropic API keys work without it).'
+    installBtn.textContent = 'Install'
+    installBtn.hidden = false
+    removeBtn.hidden = true
+  } else if (rt.state === 'installed') {
+    help.textContent = `Installed (v${rt.version}).`
+    installBtn.hidden = true
+    removeBtn.hidden = false
+  } else if (rt.state === 'update-available') {
+    help.textContent = `Update available (v${rt.installed} → v${rt.wanted}).`
+    installBtn.textContent = 'Update'
+    installBtn.hidden = false
+    removeBtn.hidden = false
+  }
+}
+
 // Draws what openGym and openNutrition use now; it becomes the baseline changes are measured from.
 window.render = function (s) {
   const first = !base
@@ -657,6 +700,7 @@ window.render = function (s) {
   // Without https://, as the panel shows it; the whole address on hover.
   $('address').textContent = s.address.replace(/^https?:\/\//, '').replace(/\/$/, '')
   $('address').title = s.address
+  renderRuntime(s.coachRuntime)
 
   $('tab-wrap').hidden = !s.nutrition
   if (s.nutrition) {
@@ -686,6 +730,17 @@ window.saved = function (r) {
   if (r.error) status(r.ok ? `Saved, but the server didn't restart: ${r.error}` : `Not saved: ${r.error}`, 'bad')
   else status('Saved. Server restarted.', 'ok')
   $(r.ok ? 'close' : 'save').focus()
+}
+
+window.coachRuntimeProgress = function (msg) {
+  status(msg, 'busy')
+}
+
+window.coachRuntimeDone = function (r) {
+  runtimeBusy = false
+  if (r.state) window.render(r.state)
+  else update()
+  status(r.message || (r.ok ? 'Done.' : 'Failed.'), r.ok ? 'ok' : 'bad')
 }
 
 // Esc, Close, Cmd+W or the window's close button: changes are never dropped without asking.
@@ -721,6 +776,13 @@ $('discard').addEventListener('click', () => send('close'))
 document.addEventListener('click', (e) => {
   const b = e.target.closest('button[data-action]')
   if (b && ['admin', 'file', 'file-nutrition'].includes(b.dataset.action)) send(b.dataset.action)
+  if (b && ['coach-runtime-install', 'coach-runtime-remove'].includes(b.dataset.action)) {
+    if (runtimeBusy || saving) return
+    runtimeBusy = true
+    update()
+    status(b.dataset.action === 'coach-runtime-install' ? 'Downloading Claude Code runtime…' : 'Removing Claude Code runtime…', 'busy')
+    send(b.dataset.action)
+  }
   const tab = e.target.closest('button[data-tab]')
   if (tab) setTab(tab.dataset.tab)
   const prov = e.target.closest('button[data-prov]')
@@ -751,6 +813,7 @@ if (location.hash === '#demo') {
   window.render({
     address: 'https://your-mac.tail1234.ts.net',
     values: { RP_NAME: 'openGym', INVITE_ONLY: true, ALLOW_GUEST: false, PASSWORD_LOGIN: false, SESSION_DAYS: 90, ADMIN_DATA_VIEW: false, COACH_DISABLED: true, AUDIT_LOG: true, AUDIT_DAYS: 90, AUDIT_IP: 'off' },
+    coachRuntime: { state: 'not-installed', wanted: '0.3.302' },
     nutrition: {
       address: 'https://your-mac.tail1234.ts.net:8443',
       values: { REGISTRATION_OPEN: false, LOGIN_REQUIRED: true, SESSION_DAYS: 30, OFF_ENABLED: true, DSLD_ENABLED: true, AI_PROVIDER: 'none', ANTHROPIC_API_KEY: '', ANTHROPIC_MODEL: '', OLLAMA_BASE_URL: 'http://localhost:11434', OLLAMA_MODEL: 'gemma3:4b', OPENAI_COMPAT_BASE_URL: '', OPENAI_COMPAT_API_KEY: '', OPENAI_COMPAT_MODEL: '' },

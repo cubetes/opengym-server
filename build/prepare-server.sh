@@ -69,6 +69,26 @@ cp "$SRC/LICENSE" "$SRC/NOTICE.md" "$OUT/"
 printf 'openGym %s, unmodified, built from %s\ntag %s, commit %s\nSource: %s/tree/%s\nThe exercise pictures are not included; the app downloads them from openGym at that commit.\n' \
     "$VERSION" "$UPSTREAM" "$TAG" "$SHA" "$UPSTREAM" "$TAG" > "$OUT/SOURCE.txt"
 printf 'commit=%s\ntree=%s\n' "$SHA" "$MEDIA_TREE" > "$OUT/media-source.txt"
+node -e '
+const fs = require("node:fs");
+const lock = JSON.parse(fs.readFileSync(process.argv[1], "utf8")).packages || {};
+const sdk = lock["node_modules/@anthropic-ai/claude-agent-sdk"];
+if (!sdk) process.exit(0);
+const fail = m => { console.error(m); process.exit(1); };
+if (!sdk.version || !sdk.resolved || !sdk.integrity) fail("claude-agent-sdk entry in package-lock.json is incomplete.");
+const platforms = {};
+for (const p of ["darwin-arm64", "win32-x64", "linux-x64", "linux-arm64"]) {
+  const name = `@anthropic-ai/claude-agent-sdk-${p}`;
+  const e = lock[`node_modules/${name}`];
+  if (!e || !e.resolved || !e.integrity) fail(`missing ${name} in package-lock.json.`);
+  platforms[p] = { name, url: e.resolved, integrity: e.integrity };
+}
+fs.writeFileSync(process.argv[2], JSON.stringify({
+  version: sdk.version,
+  sdk: { name: "@anthropic-ai/claude-agent-sdk", url: sdk.resolved, integrity: sdk.integrity },
+  platforms,
+}, null, 2) + "\n");
+' "$SRC/api/package-lock.json" "$OUT/claude-runtime.json" || fail "couldn't read Claude runtime metadata from package-lock.json."
 printf '%s\n' "$VERSION" > "$OUT/VERSION"
 end_steps
 echo "✓ openGym $VERSION ($SHA) prepared in $OUT, total $(fmt $(($(date +%s) - T0)))"

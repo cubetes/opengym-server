@@ -22,14 +22,14 @@ fn cli(home: &Path, args: &[&str]) -> (i32, String, String) {
 #[test]
 fn cli_usage_exit_2() {
     let h = home("usage");
-    for args in [&[][..], &["nope"], &["setup", "--headless", "--local"], &["setup", "--bogus"], &["phone"], &["phone", "off"], &["status", "-x"], &["logs", "extra"]] {
+    for args in [&[][..], &["nope"], &["setup", "--headless", "--local"], &["setup", "--bogus"], &["phone"], &["phone", "off"], &["coach-runtime"], &["coach-runtime", "bogus"], &["status", "-x"], &["logs", "extra"]] {
         let (code, _, err) = cli(&h, args);
         assert_eq!(code, 2, "{args:?}");
         assert!(err.contains("opengym-server setup"), "{args:?} printed no usage: {err}");
     }
     let (code, out, _) = cli(&h, &["--help"]);
     assert_eq!(code, 0);
-    for c in ["setup", "status [--json]", "start | stop | restart", "logs [-f]", "backup", "phone on", "update", "uninstall [--yes]", "open", "run"] {
+    for c in ["setup", "status [--json]", "start | stop | restart", "logs [-f]", "backup", "phone on", "coach-runtime install | remove | status", "update", "uninstall [--yes]", "open", "run"] {
         assert!(out.contains(c), "--help lacks {c}:\n{out}");
     }
     assert!(!out.contains("adopt"), "adopt is not advertised");
@@ -53,5 +53,8 @@ fn before_setup() {
     assert_eq!(cli(&h, &["open"]).0, 1);
     assert_eq!(cli(&h, &["backup"]).0, 0);
     assert_eq!(cli(&h, &["stop"]).0, 0);
+    let (code, out, _) = cli(&h, &["coach-runtime", "status"]);
+    assert_eq!(code, 0);
+    assert!(!out.trim().is_empty());
     std::fs::remove_dir_all(&h).unwrap();
 }
