@@ -23,7 +23,16 @@ fetch_node() {
     [ -n "$f" ] || fail "nodejs.org lists no Node 26 for $1."
     curl -fsSL "https://nodejs.org/dist/latest-v26.x/$f" -o "$2/$f" || fail "couldn't download $f."
     (cd "$2" && grep " $f\$" SHASUMS256.txt | sha256 -c - >/dev/null) || fail "$f doesn't match its published fingerprint."
-    if [ $ext = zip ]; then unzip -q "$2/$f" -d "$2"; else tar -xzf "$2/$f" -C "$2"; fi
+    if [ $ext = zip ]; then
+        # Windows' own tar (bsdtar) reads zip files; Git Bash on windows-latest has no unzip.
+        if [ -n "${SYSTEMROOT:-}" ]; then
+            "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$2/$f")" -C "$(cygpath -w "$2")" || fail "couldn't unpack $f."
+        else
+            unzip -q "$2/$f" -d "$2" || fail "couldn't unpack $f."
+        fi
+    else
+        tar -xzf "$2/$f" -C "$2" || fail "couldn't unpack $f."
+    fi
     echo "$2/${f%".$ext"}"
 }
 
